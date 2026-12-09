@@ -239,6 +239,77 @@ const ops: Record<string, (a: any) => Promise<any>> = {
     const { data, error } = await query; must(error)
     return (data || []).map(cueShape)
   },
+
+  // Same row Cue's "Push" button writes (cue-app App.jsx submitPush): the
+  // media-bridge daemon on the Beelink polls media_requests, adds the title to
+  // Radarr/Sonarr and writes progress back onto the row. No tmdb_id argument on
+  // purpose: the bridge trusts an id blindly, so a wrong one from the model
+  // would download the wrong film. Without one it matches on title + year and
+  // refuses a guess. An id Cue's own enrichment stored is passed through.
+  async cue_push({ title, type, year, season }) {
+    const media = type === 'tv' ? 'tv' : type === 'movie' || !type ? 'movie' : null
+    if (!media) throw new Error('Only movies and TV shows can be downloaded.')
+    const added = await ops.cue_add({ title, type: media, year })
+    if (!added.id) throw new Error('Could not find or create the Cue item.')
+    const { data: rec, error: recErr } = await admin.from('recommendations')
+      .select('id,title,year,extension').eq('id', added.id).eq('user_id', OWNER_ID).single()
+    must(recErr)
+    if (!rec) throw new Error('Could not read the Cue item.')
+    const ext = rec.extension || {}
+    const tmdb = Number(ext.tmdb_id)
+    const y = Number(year) || Number(rec.year) || Number(ext.release_year) || Number(ext.first_air_year) || null
+    // Number(null) is 0, which Sonarr reads as Specials; null = whole show.
+    const s = media === 'tv' && season !== null && season !== undefined && season !== '' &&
+      Number.isInteger(Number(season)) ? Number(season) : null
+
+    let dup = admin.from('media_requests').select('id,status,detail')
+      .eq('user_id', OWNER_ID).eq('media_type', media).eq('title', rec.title)
+      .not('status', 'in', '("failed","cancelled")')
+    dup = s === null ? dup.is('season', null) : dup.eq('season', s)
+    const { data: existing, error: dupErr } = await dup.limit(1)
+    must(dupErr)
+    if (existing?.[0]) {
+      return { ok: true, queued: false, request_id: existing[0].id, ...pushShape(existing[0]),
+        result: `${rec.title}: already requested (${existing[0].status})` }
+    }
+
+    const { data: row, error } = await admin.from('media_requests').insert({
+      user_id: OWNER_ID,
+      media_type: media,
+      tmdb_id: Number.isInteger(tmdb) && tmdb > 0 ? tmdb : null,
+      title: rec.title,
+      year: y,
+      season: s,
+      status: 'pending',
+      rec_id: rec.id,
+      source_app: 'cue',
+    }).select('id').single()
+    if (error) {
+      if (error.code === '23505') return { ok: true, queued: false, result: `${rec.title}: already requested` }
+      must(error)
+    }
+    return { ok: true, queued: true, request_id: row!.id, added_to_cue: added.added,
+      result: `${rec.title}${y ? ` (${y})` : ''}${s !== null ? ` S${s}` : ''} -> download queued` }
+  },
+  async cue_downloads({ q, limit }) {
+    let query = admin.from('media_requests')
+      .select('id,title,media_type,year,season,status,detail,requested_at')
+      .eq('user_id', OWNER_ID).order('requested_at', { ascending: false }).limit(clampLimit(limit, 10, 50))
+    if (q) query = query.ilike('title', like(q))
+    const { data, error } = await query; must(error)
+    return (data || []).map((r: any) => ({
+      request_id: r.id, title: r.title, type: r.media_type, year: r.year, season: r.season,
+      requested_at: r.requested_at, ...pushShape(r),
+    }))
+  },
+}
+
+// detail is JSON on current rows, a plain string on legacy ones, or null.
+function pushShape(r: any) {
+  let d: any = {}
+  try { d = typeof r.detail === 'string' ? JSON.parse(r.detail) : r.detail || {} } catch { d = { msg: String(r.detail) } }
+  if (!d || typeof d !== 'object') d = {}
+  return { status: r.status, pct: d.pct ?? null, eta: d.eta ?? null, message: d.msg ?? null }
 }
 
 // ── tool registry ──
@@ -260,6 +331,8 @@ const TOOLS = [
   { name: 'cue_add', description: "Add a movie, show, book, podcast, album, article or video to Nate's Cue watch/read list. Resolve vague requests (\"the new Jason Bateman movie\") to the exact title first, with a web search if needed, and pass year when known. Already-listed titles are reported, not duplicated. Cue fills in poster and synopsis itself.", inputSchema: S({ title: str, type: MEDIA, year: num, recommended_by: { type: 'string', description: 'Who recommended it, if Nate says.' } }, ['title', 'type']) },
   { name: 'cue_search', description: "Search Nate's Cue list by title, any status (queued, active, done). Use before cue_add to check, or to answer \"did I already watch X\".", inputSchema: S({ q: str, limit: num }, ['q']) },
   { name: 'cue_list', description: "List Cue items. status: queued (the backlog, default), active (in progress), done, or all. up_next_only returns Nate's ranked Up Next shortlist (defaults to everything not finished).", inputSchema: S({ status: { type: 'string', enum: ['queued', 'active', 'done', 'all'] }, type: MEDIA, up_next_only: bool, limit: num }) },
+  { name: 'cue_push', description: "Download a movie or TV show to Nate's home media server (\"download Die Hard 2\", \"get season 2 of Severance\"). Adds it to Cue if it is not there, then queues the download; the server finds a copy and it appears in Jellyfin, usually within 10 to 20 minutes. Resolve the exact title first and always pass year. For TV, season is one season number; omit it for the whole show. A title already requested is reported, not queued twice. Check progress with cue_downloads.", inputSchema: S({ title: str, type: { type: 'string', enum: ['movie', 'tv'] }, year: num, season: num }, ['title', 'type']) },
+  { name: 'cue_downloads', description: "Status of recent downloads pushed from Cue, newest first: pending, added (searching), downloading (with pct and eta), downloaded, failed (with message), watching (waiting for a release). Filter by title substring q.", inputSchema: S({ q: str, limit: num }) },
 ]
 
 // ── auth helpers ──
@@ -281,7 +354,7 @@ async function handleRpc(msg: any) {
       protocolVersion: params?.protocolVersion || '2025-06-18',
       capabilities: { tools: {} },
       serverInfo: { name: 'suite', version: '0.1.0' },
-      instructions: "Nate's Stock (groceries, pantry, recipes) and Cue (watch/read list) apps. Act on plain requests like \"add bacon to Stock\" or \"add the new Jason Bateman movie to Cue\" without asking to confirm, then report the one-line result.",
+      instructions: "Nate's Stock (groceries, pantry, recipes) and Cue (watch/read list) apps. Act on plain requests like \"add bacon to Stock\" or \"add the new Jason Bateman movie to Cue\" without asking to confirm, then report the one-line result. \"Download <movie or show>\" means cue_push.",
     })
   }
   if (method === 'ping') return reply({})
