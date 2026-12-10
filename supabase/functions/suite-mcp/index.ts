@@ -11,7 +11,7 @@
 // Writes go through the capture router's writers (`_shared/router/writers.ts`)
 // so "add bacon to Stock" from Claude and "I'm out of bacon" from the watch
 // Shortcut produce identical rows. Those writers run under the service key and
-// scope every row to OWNER_ID; reads here do the same.
+// scope every row to a user id; reads here do the same (see Ctx below).
 //
 // Deploy FROM THE REPO ROOT with --no-verify-jwt (it implements its own auth):
 //   supabase functions deploy suite-mcp --no-verify-jwt --project-ref xsmnfcmtbpeaccnyinkr
@@ -38,6 +38,32 @@ const LOGIN_UI = Deno.env.get('SUITE_MCP_LOGIN_URL') ||
   'https://nates123-cmd.github.io/Course-plus-app/suite-mcp-login.html'
 
 const admin = createClient(SUPABASE_URL, SERVICE_KEY, { auth: { persistSession: false } })
+
+// Who a request acts as. The owner (Nate) and the people in his household
+// (household_members, the same table Rounds and Sip share through) may connect.
+// Stock and Rounds are one household list stored under the owner, so those
+// tools keep using OWNER_ID for everyone; Cue, downloads and Tide are personal
+// and use ctx.uid.
+type Ctx = { uid: string; email: string; owner: boolean }
+const OWNER_ONLY_TOOLS = ['tide_drink']
+const members = new Map<string, { ctx: Ctx | null; at: number }>()
+async function ctxForEmail(raw: string | null | undefined): Promise<Ctx | null> {
+  const email = String(raw || '').trim().toLowerCase()
+  if (!email) return null
+  if (email === ALLOWED_EMAIL) return { uid: OWNER_ID, email, owner: true }
+  const hit = members.get(email)
+  if (hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.ctx
+  let ctx: Ctx | null = null
+  const { data: hm } = await admin.from('household_members').select('member_email').eq('owner_id', OWNER_ID)
+  if ((hm || []).some((r: any) => String(r.member_email).toLowerCase() === email)) {
+    // The member must already have a suite account; nothing is created here.
+    const { data } = await admin.auth.admin.listUsers({ page: 1, perPage: 200 })
+    const u = (data?.users || []).find((x: any) => String(x.email).toLowerCase() === email)
+    if (u) ctx = { uid: u.id, email, owner: false }
+  }
+  members.set(email, { ctx, at: Date.now() })
+  return ctx
+}
 
 // ── small utils ──
 const b64url = (bytes: Uint8Array) =>
@@ -116,20 +142,20 @@ const cueShape = (r: any) => ({
 })
 
 // ── data ops ──
-const ops: Record<string, (a: any) => Promise<any>> = {
+const ops: Record<string, (a: any, ctx: Ctx) => Promise<any>> = {
   // ---------- Stock: write ----------
-  async stock_add_to_shopping({ items }) {
+  async stock_add_to_shopping({ items }, ctx) {
     // Pantry item with this exact name -> marked "out" (Stock promotes it to
     // the shopping list itself). Otherwise -> a manual shopping-list extra.
     return eachItem(asList(items), (n) => writeStockOut(admin, OWNER_ID, routed('stock_out', n), 'claude'))
   },
-  async stock_mark_low({ items }) {
+  async stock_mark_low({ items }, ctx) {
     return eachItem(asList(items), (n) => writeStockLow(admin, OWNER_ID, routed('stock_out', n), 'claude'))
   },
-  async stock_add_staple({ items }) {
+  async stock_add_staple({ items }, ctx) {
     return eachItem(asList(items), (n) => writeStockStaple(admin, OWNER_ID, routed('stock_staple', n)))
   },
-  async stock_add_idea({ title, note }) {
+  async stock_add_idea({ title, note }, ctx) {
     const t = String(title || '').trim()
     if (!t) throw new Error('title is required')
     const n = String(note || '').trim()
@@ -138,7 +164,7 @@ const ops: Record<string, (a: any) => Promise<any>> = {
   },
 
   // ---------- Stock: read ----------
-  async stock_shopping_list() {
+  async stock_shopping_list(_a: any, ctx) {
     const [extras, pantry] = await Promise.all([
       admin.from('extras').select('data').eq('user_id', OWNER_ID),
       admin.from('pantry_items').select('data').eq('user_id', OWNER_ID).in('data->>status', ['low', 'out']),
@@ -156,7 +182,7 @@ const ops: Record<string, (a: any) => Promise<any>> = {
       pantry_low_or_out: (pantry.data || []).map((r: any) => ({ name: r.data?.canonicalName, status: r.data?.status })),
     }
   },
-  async stock_pantry({ q, status, location, staples_only, limit }) {
+  async stock_pantry({ q, status, location, staples_only, limit }, ctx) {
     let query = admin.from('pantry_items').select('data').eq('user_id', OWNER_ID).limit(clampLimit(limit, 60, 200))
     if (q) query = query.ilike('data->>canonicalName', like(q))
     if (status) query = query.eq('data->>status', status)
@@ -173,7 +199,7 @@ const ops: Record<string, (a: any) => Promise<any>> = {
       }))
       .sort((a: any, b: any) => String(a.name).localeCompare(String(b.name)))
   },
-  async stock_find_recipe({ q, ingredient, favorites_only, limit }) {
+  async stock_find_recipe({ q, ingredient, favorites_only, limit }, ctx) {
     if (!q && !ingredient && !favorites_only) throw new Error('Give q (title words), ingredient, or favorites_only.')
     let query = admin.from('recipes').select('id, data').eq('user_id', OWNER_ID).limit(clampLimit(limit, 15, 50))
     if (q) query = query.ilike('data->>title', like(q))
@@ -197,11 +223,11 @@ const ops: Record<string, (a: any) => Promise<any>> = {
   },
 
   // ---------- Cue ----------
-  async cue_add({ title, type, year, recommended_by }) {
+  async cue_add({ title, type, year, recommended_by }, ctx) {
     const t = String(title || '').trim()
     if (!t) throw new Error('title is required')
     const media = (CUE_MEDIA.includes(type) ? type : 'movie') as CueMedia
-    const r = await writeCueAdd(admin, OWNER_ID, routed('cue_add', t, { media }), `claude: ${t}`)
+    const r = await writeCueAdd(admin, ctx.uid, routed('cue_add', t, { media }), `claude: ${t}`)
     // The writer inserts a bare row; fill the two fields it has no slot for.
     // Cue's own enrichment (poster, synopsis, genre) runs on next app open.
     const patch: Record<string, unknown> = {}
@@ -210,24 +236,24 @@ const ops: Record<string, (a: any) => Promise<any>> = {
     if (recommended_by && String(recommended_by).trim()) patch.recommended_by = String(recommended_by).trim()
     const fresh = r.line.endsWith('-> queued')
     if (fresh && r.record_id && Object.keys(patch).length) {
-      const { error } = await admin.from('recommendations').update(patch).eq('id', r.record_id).eq('user_id', OWNER_ID)
+      const { error } = await admin.from('recommendations').update(patch).eq('id', r.record_id).eq('user_id', ctx.uid)
       must(error)
     }
     return { ok: true, added: fresh, result: r.line, id: r.record_id }
   },
-  async cue_search({ q, limit }) {
+  async cue_search({ q, limit }, ctx) {
     if (!q) throw new Error('q is required')
     const { data, error } = await admin.from('recommendations').select('*')
-      .eq('user_id', OWNER_ID).ilike('title', like(q))
+      .eq('user_id', ctx.uid).ilike('title', like(q))
       .order('created_at', { ascending: false }).limit(clampLimit(limit, 15, 50))
     must(error)
     return (data || []).map(cueShape)
   },
-  async cue_list({ status, type, up_next_only, limit }) {
+  async cue_list({ status, type, up_next_only, limit }, ctx) {
     // Up Next mixes started and not-started items, so by default it shows
     // everything not finished; the plain list defaults to the queued backlog.
     status = status || (up_next_only ? 'unfinished' : 'queued')
-    let query = admin.from('recommendations').select('*').eq('user_id', OWNER_ID)
+    let query = admin.from('recommendations').select('*').eq('user_id', ctx.uid)
       .neq('media_type', 'restaurant').limit(clampLimit(limit, 30, 100))
     if (type) query = query.eq('media_type', type)
     if (up_next_only) query = query.not('queue_rank', 'is', null).order('queue_rank', { ascending: true })
@@ -246,13 +272,13 @@ const ops: Record<string, (a: any) => Promise<any>> = {
   // purpose: the bridge trusts an id blindly, so a wrong one from the model
   // would download the wrong film. Without one it matches on title + year and
   // refuses a guess. An id Cue's own enrichment stored is passed through.
-  async cue_push({ title, type, year, season, author }) {
+  async cue_push({ title, type, year, season, author }, ctx) {
     const media = ['tv', 'book'].includes(type) ? type : type === 'movie' || !type ? 'movie' : null
     if (!media) throw new Error('Only movies, TV shows and books can be downloaded.')
-    const added = await ops.cue_add({ title, type: media, year })
+    const added = await ops.cue_add({ title, type: media, year }, ctx)
     if (!added.id) throw new Error('Could not find or create the Cue item.')
     const { data: rec, error: recErr } = await admin.from('recommendations')
-      .select('id,title,year,extension').eq('id', added.id).eq('user_id', OWNER_ID).single()
+      .select('id,title,year,extension').eq('id', added.id).eq('user_id', ctx.uid).single()
     must(recErr)
     if (!rec) throw new Error('Could not read the Cue item.')
     const ext = rec.extension || {}
@@ -264,7 +290,7 @@ const ops: Record<string, (a: any) => Promise<any>> = {
       Number.isInteger(Number(season)) ? Number(season) : null
 
     let dup = admin.from('media_requests').select('id,status,detail')
-      .eq('user_id', OWNER_ID).eq('media_type', media).eq('title', rec.title)
+      .eq('user_id', ctx.uid).eq('media_type', media).eq('title', rec.title)
       .not('status', 'in', '("failed","cancelled")')
     dup = s === null ? dup.is('season', null) : dup.eq('season', s)
     const { data: existing, error: dupErr } = await dup.limit(1)
@@ -275,7 +301,7 @@ const ops: Record<string, (a: any) => Promise<any>> = {
     }
 
     const { data: row, error } = await admin.from('media_requests').insert({
-      user_id: OWNER_ID,
+      user_id: ctx.uid,
       media_type: media,
       tmdb_id: media !== 'book' && Number.isInteger(tmdb) && tmdb > 0 ? tmdb : null,
       title: rec.title,
@@ -295,10 +321,10 @@ const ops: Record<string, (a: any) => Promise<any>> = {
     return { ok: true, queued: true, request_id: row!.id, added_to_cue: added.added,
       result: `${rec.title}${y ? ` (${y})` : ''}${s !== null ? ` S${s}` : ''} -> download queued` }
   },
-  async cue_downloads({ q, limit }) {
+  async cue_downloads({ q, limit }, ctx) {
     let query = admin.from('media_requests')
       .select('id,title,media_type,year,season,status,detail,requested_at')
-      .eq('user_id', OWNER_ID).order('requested_at', { ascending: false }).limit(clampLimit(limit, 10, 50))
+      .eq('user_id', ctx.uid).order('requested_at', { ascending: false }).limit(clampLimit(limit, 10, 50))
     if (q) query = query.ilike('title', like(q))
     const { data, error } = await query; must(error)
     return (data || []).map((r: any) => ({
@@ -309,10 +335,10 @@ const ops: Record<string, (a: any) => Promise<any>> = {
 
   // Movies only: the bridge has no cancel path for books, and unmonitoring a
   // whole series to stop one season is not what "cancel" means for TV.
-  async cue_cancel_download({ title }) {
+  async cue_cancel_download({ title }, ctx) {
     if (!title) throw new Error('title is required')
     const { data, error } = await admin.from('media_requests').select('id,title,media_type,status')
-      .eq('user_id', OWNER_ID).ilike('title', like(title))
+      .eq('user_id', ctx.uid).ilike('title', like(title))
       .in('status', ['pending', 'added', 'downloading', 'choosing', 'watching'])
       .order('requested_at', { ascending: false }).limit(5)
     must(error)
@@ -320,24 +346,24 @@ const ops: Record<string, (a: any) => Promise<any>> = {
     if (data.length > 1) {
       return { ok: false, result: 'More than one active download matches; use the exact title.', matches: data.map((r: any) => r.title) }
     }
-    return box('media_cancel', { request_id: data[0].id })
+    return box(ctx, 'media_cancel', { request_id: data[0].id })
   },
 
   // ---------- Podcasts (ad-free feed on the home server) ----------
-  podcast_add: ({ url, mode }) => box('podcast_add', { url, mode: mode || 'episode' }, 50_000),
-  podcast_status: ({ limit }) => box('podcast_status', { limit }),
-  podcast_shows: () => box('podcast_shows', {}),
-  podcast_unfollow: ({ show }) => box('podcast_unfollow', { show }),
+  podcast_add: ({ url, mode }, ctx) => box(ctx, 'podcast_add', { url, mode: mode || 'episode' }, 50_000),
+  podcast_status: ({ limit }, ctx) => box(ctx, 'podcast_status', { limit }),
+  podcast_shows: (_a: any, ctx) => box(ctx, 'podcast_shows', {}),
+  podcast_unfollow: ({ show }, ctx) => box(ctx, 'podcast_unfollow', { show }),
 
   // ---------- Smart home (Home Assistant on the home server) ----------
-  home_state: ({ q, kind }) => box('home_state', { q, kind }),
-  home_set: ({ entity_id, action, brightness_pct, temperature, mode, position }) =>
-    box('home_set', { entity_id, action, brightness_pct, temperature, mode, position }),
+  home_state: ({ q, kind }, ctx) => box(ctx, 'home_state', { q, kind }),
+  home_set: ({ entity_id, action, brightness_pct, temperature, mode, position }, ctx) =>
+    box(ctx, 'home_set', { entity_id, action, brightness_pct, temperature, mode, position }),
 
   // ---------- Rounds (read only) ----------
   // No add tool on purpose: the app resolves a Google place id in the browser,
   // and a row without one never gets hours, routing or happy-hour data.
-  async rounds_list({ status, tag, q, hood, happy_hour_only, limit }) {
+  async rounds_list({ status, tag, q, hood, happy_hour_only, limit }, ctx) {
     let query = admin.from('rounds_places')
       .select('name,hood,kind,note,status,tags,lists,rec_by,l_stop,moped_min,happy_hour,links,created_at')
       .eq('owner_id', OWNER_ID).order('created_at', { ascending: false }).limit(clampLimit(limit, 25, 100))
@@ -358,10 +384,14 @@ const ops: Record<string, (a: any) => Promise<any>> = {
   // ---------- Sip (read only) ----------
   // No write tools on purpose: the app fills the palate axes with a model
   // lookup before insert, and wine ratings sync out to wine.com.
-  async sip_list({ category, status, q, limit }) {
+  async sip_list({ category, status, q, limit }, ctx) {
     let query = admin.from('sip_tastings')
       .select('category,name,producer,style,origin,abv,rating,notes,tasted_on,created_at')
-      .eq('user_id', OWNER_ID).limit(clampLimit(limit, 25, 100))
+      .limit(clampLimit(limit, 25, 100))
+    // Wine is shared across the household (same rule as Sip's RLS); beer and
+    // spirits stay with whoever logged them.
+    query = ctx.owner ? query.eq('user_id', OWNER_ID)
+      : query.or(`user_id.eq.${ctx.uid},and(user_id.eq.${OWNER_ID},category.eq.wine)`)
     if (category) query = query.eq('category', category)
     if (status === 'to_try') query = query.is('rating', null).order('created_at', { ascending: false })
     else if (status === 'tried') query = query.not('rating', 'is', null).order('rating', { ascending: false })
@@ -374,7 +404,10 @@ const ops: Record<string, (a: any) => Promise<any>> = {
   // ---------- Tide ----------
   // Drinks go through Tide's own drink-log function, never a direct insert:
   // it owns the session, the double-tap guard, the BAC readout and the alerts.
-  async tide_drink({ action, type, count }) {
+  async tide_drink({ action, type, count }, ctx) {
+    // drink-log is wired to one Tide account (TIDE_DRINK_USER_ID), so anyone
+    // else's drink would land in Nate's session.
+    if (!ctx.owner) throw new Error('Drink logging from chat is only set up for Nate. Log it in the Tide app.')
     const a = ['log', 'undo', 'status', 'end'].includes(action) ? action : 'log'
     const body: Record<string, unknown> = { action: a, format: 'json' }
     if (a === 'log') {
@@ -391,37 +424,37 @@ const ops: Record<string, (a: any) => Promise<any>> = {
     if (!res.ok) throw new Error(out?.error || `drink-log ${res.status}`)
     return out
   },
-  async tide_log_water({ ml }) {
+  async tide_log_water({ ml }, ctx) {
     const q = Number(ml)
     if (!(q > 0 && q <= 5000)) throw new Error('ml must be between 1 and 5000')
     const { error } = await admin.from('tide_intake_logs').insert({
-      user_id: OWNER_ID, category: 'water', quantity: q, unit: 'ml',
+      user_id: ctx.uid, category: 'water', quantity: q, unit: 'ml',
       logged_at: new Date().toISOString(), log_date: tideDay(),
     })
     must(error)
     return { ok: true, result: `Tide: ${q} ml water logged` }
   },
-  async tide_log_food({ name, kcal, protein_g, carbs_g, fat_g }) {
+  async tide_log_food({ name, kcal, protein_g, carbs_g, fat_g }, ctx) {
     const n = String(name || '').trim()
     const k = Number(kcal)
     if (!n) throw new Error('name is required')
     if (!(k >= 0 && k <= 10000)) throw new Error('kcal is required (estimate it if Nate did not say)')
     const g = (v: unknown) => (v === null || v === undefined || v === '' || !(Number(v) >= 0) ? null : Number(v))
     const { error } = await admin.from('tide_intake_logs').insert({
-      user_id: OWNER_ID, category: 'food', item_type: n, quantity: k, unit: 'kcal',
+      user_id: ctx.uid, category: 'food', item_type: n, quantity: k, unit: 'kcal',
       logged_at: new Date().toISOString(), log_date: tideDay(),
       metadata: { kcal: k, protein_g: g(protein_g), carbs_g: g(carbs_g), fat_g: g(fat_g), source: 'claude' },
     })
     must(error)
     return { ok: true, result: `Tide: ${n} (${k} kcal) logged` }
   },
-  async tide_today() {
+  async tide_today(_a: any, ctx) {
     const day = tideDay()
     const [intake, drinks] = await Promise.all([
       admin.from('tide_intake_logs').select('category,item_type,quantity,unit,metadata,logged_at')
-        .eq('user_id', OWNER_ID).eq('log_date', day).order('logged_at', { ascending: true }),
+        .eq('user_id', ctx.uid).eq('log_date', day).order('logged_at', { ascending: true }),
       admin.from('tide_indulge_entries').select('drink_type,standard_units,entry_at')
-        .eq('user_id', OWNER_ID).eq('kind', 'alcohol').eq('log_date', day).order('entry_at', { ascending: true }),
+        .eq('user_id', ctx.uid).eq('kind', 'alcohol').eq('log_date', day).order('entry_at', { ascending: true }),
     ])
     must(intake.error); must(drinks.error)
     const rows = intake.data || []
@@ -453,10 +486,10 @@ const orLike = (s: string) => `"${like(s).replace(/"/g, '')}"`
 // Queue a command for the chat-bridge daemon on the home server and wait for
 // its answer. claude.ai cannot reach the box, so this row is the only road in;
 // the daemon runs a fixed allowlist of handlers and refuses anything else.
-async function box(kind: string, args: Record<string, unknown>, waitMs = 30_000) {
+async function box(ctx: Ctx, kind: string, args: Record<string, unknown>, waitMs = 30_000) {
   const clean = Object.fromEntries(Object.entries(args).filter(([, v]) => v !== undefined && v !== null && v !== ''))
   const { data: row, error } = await admin.from('box_commands')
-    .insert({ user_id: OWNER_ID, kind, args: clean }).select('id').single()
+    .insert({ user_id: ctx.uid, kind, args: clean }).select('id').single()
   must(error)
   const until = Date.now() + waitMs
   while (Date.now() < until) {
@@ -523,7 +556,7 @@ async function emailForToken(token: string | null): Promise<string | null> {
 }
 
 // ── MCP JSON-RPC ──
-async function handleRpc(msg: any) {
+async function handleRpc(msg: any, ctx: Ctx) {
   const { id, method, params } = msg
   const reply = (result: any) => ({ jsonrpc: '2.0', id, result })
   if (method === 'initialize') {
@@ -531,16 +564,17 @@ async function handleRpc(msg: any) {
       protocolVersion: params?.protocolVersion || '2025-06-18',
       capabilities: { tools: {} },
       serverInfo: { name: 'suite', version: '0.1.0' },
-      instructions: "Nate's Stock (groceries, pantry, recipes), Cue (watch/read list and downloads), podcasts, smart home, Rounds (places), Sip (drinks) and Tide (intake) tools. Act on plain requests like \"add bacon to Stock\" or \"add the new Jason Bateman movie to Cue\" without asking to confirm, then report the one-line result. \"Download <movie, show or book>\" means cue_push. For smart home requests call home_state first to get the entity_id, then home_set.",
+      instructions: `Signed in as ${ctx.owner ? 'Nate' : ctx.email + ', a member of Nate\'s household'}. Tools for the household's apps: Stock (groceries, pantry, recipes), Rounds (places), podcasts and smart home are shared by the household; the Cue list, downloads and Tide belong to the signed-in person, so where a tool description says Nate it means whoever is signed in. ` + "Act on plain requests like \"add bacon to Stock\" or \"add the new Jason Bateman movie to Cue\" without asking to confirm, then report the one-line result. \"Download <movie, show or book>\" means cue_push. For smart home requests call home_state first to get the entity_id, then home_set.",
     })
   }
   if (method === 'ping') return reply({})
-  if (method === 'tools/list') return reply({ tools: TOOLS })
+  const allowed = (n: string) => ctx.owner || !OWNER_ONLY_TOOLS.includes(n)
+  if (method === 'tools/list') return reply({ tools: TOOLS.filter((t) => allowed(t.name)) })
   if (method === 'tools/call') {
     const name = params?.name, args = params?.arguments || {}
-    if (!TOOLS.find((t) => t.name === name)) return { jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${name}` } }
+    if (!TOOLS.find((t) => t.name === name) || !allowed(name)) return { jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${name}` } }
     try {
-      const out = await ops[name](args)
+      const out = await ops[name](args, ctx)
       return reply({ content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] })
     } catch (e) {
       return reply({ content: [{ type: 'text', text: 'Error: ' + ((e as Error)?.message || String(e)) }], isError: true })
@@ -615,7 +649,7 @@ Deno.serve(async (req) => {
 
   if (sub === '/authorize/send' && req.method === 'POST') {
     const { email } = await req.json().catch(() => ({}))
-    if (!email || String(email).toLowerCase() !== ALLOWED_EMAIL) return json({ error: 'This email is not authorized.' }, 403)
+    if (!(await ctxForEmail(email))) return json({ error: 'This email is not authorized.' }, 403)
     const authc = createClient(SUPABASE_URL, ANON_KEY, { auth: { persistSession: false } })
     const { error } = await authc.auth.signInWithOtp({ email, options: { shouldCreateUser: false } })
     if (error) return json({ error: error.message }, 400)
@@ -624,7 +658,7 @@ Deno.serve(async (req) => {
 
   if (sub === '/authorize/verify' && req.method === 'POST') {
     const { email, token, redirect_uri, state, code_challenge } = await req.json().catch(() => ({}))
-    if (!email || String(email).toLowerCase() !== ALLOWED_EMAIL) return json({ error: 'Email not authorized.' }, 403)
+    if (!(await ctxForEmail(email))) return json({ error: 'Email not authorized.' }, 403)
     if (!isAllowedRedirect(redirect_uri) || !code_challenge) return json({ error: 'Invalid request.' }, 400)
     const authc = createClient(SUPABASE_URL, ANON_KEY, { auth: { persistSession: false } })
     const { data, error } = await authc.auth.verifyOtp({ email, token: String(token).replace(/\D/g, ''), type: 'email' })
@@ -668,8 +702,10 @@ Deno.serve(async (req) => {
   if (sub === '/') {
     const auth = req.headers.get('authorization') || ''
     const bearer = auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : null
-    const email = await emailForToken(bearer)
-    if (!email) {
+    // Re-checked on every call, so removing someone from household_members
+    // cuts off their existing tokens within the cache window.
+    const ctx = await ctxForEmail(await emailForToken(bearer))
+    if (!ctx) {
       return new Response(JSON.stringify({ error: 'unauthorized' }), {
         status: 401,
         headers: { 'Content-Type': 'application/json', ...CORS, 'WWW-Authenticate': `Bearer resource_metadata="${BASE}/.well-known/oauth-protected-resource"` },
@@ -681,13 +717,13 @@ Deno.serve(async (req) => {
     if (Array.isArray(payload)) {
       const out = []
       for (const msg of payload) {
-        if (msg?.id !== undefined && msg?.id !== null) out.push(await handleRpc(msg))
-        else await handleRpc(msg)
+        if (msg?.id !== undefined && msg?.id !== null) out.push(await handleRpc(msg, ctx))
+        else await handleRpc(msg, ctx)
       }
       return json(out)
     }
-    if (payload.id === undefined || payload.id === null) { await handleRpc(payload).catch(() => {}); return new Response(null, { status: 202, headers: CORS }) }
-    return json(await handleRpc(payload))
+    if (payload.id === undefined || payload.id === null) { await handleRpc(payload, ctx).catch(() => {}); return new Response(null, { status: 202, headers: CORS }) }
+    return json(await handleRpc(payload, ctx))
   }
 
   return new Response('Not found', { status: 404, headers: CORS })

@@ -22,7 +22,8 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=%h/apps/chat-bridge
 EnvironmentFile=%h/media-bridge/bridge.env
-Environment=CHAT_BRIDGE_OWNER=24c79501-4011-46c9-a3d3-a716d732d69c
+# Household members allowed to queue commands: Nate, Amanda.
+Environment=CHAT_BRIDGE_OWNERS=24c79501-4011-46c9-a3d3-a716d732d69c,64fe2bee-88f2-442f-9a22-4b76cd7541b7
 ExecStart=/usr/bin/python3 %h/apps/chat-bridge/chat_bridge.py
 Restart=always
 RestartSec=10

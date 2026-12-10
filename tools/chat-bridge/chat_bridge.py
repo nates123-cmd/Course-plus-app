@@ -11,7 +11,7 @@ and writes the result back onto the row:
 Safety rules, in order of importance:
   * Only the handlers in HANDLERS exist. There is no generic "run this" path
     and nothing here ever goes through a shell.
-  * Only rows owned by CHAT_BRIDGE_OWNER are run.
+  * Only rows owned by a user in CHAT_BRIDGE_OWNERS are run.
   * A row older than MAX_AGE seconds is failed, not run, so a command queued
     while the daemon was down cannot fire hours later (an AC turning on at 3am).
   * Home Assistant calls are limited to the domains and switches in
@@ -29,7 +29,8 @@ from datetime import datetime, timezone
 
 SB_URL = os.environ["SUPABASE_URL"].rstrip("/")
 SB_KEY = os.environ["SUPABASE_SERVICE_KEY"]
-OWNER = os.environ["CHAT_BRIDGE_OWNER"]
+# Comma-separated Supabase user ids whose commands are run (the household).
+OWNERS = [u.strip() for u in os.environ["CHAT_BRIDGE_OWNERS"].split(",") if u.strip()]
 RADARR = (os.environ.get("RADARR_URL", "http://localhost:7878").rstrip("/"), os.environ.get("RADARR_KEY", ""))
 POLL = float(os.environ.get("CHAT_BRIDGE_POLL", "2"))
 MAX_AGE = int(os.environ.get("CHAT_BRIDGE_MAX_AGE", "90"))
@@ -305,13 +306,13 @@ def _radarr(method, path, body=None):
     return http(method, f"{RADARR[0]}/api/v3/{path}", {"X-Api-Key": RADARR[1]}, body, timeout=30)
 
 
-def media_cancel(args):
-    """Stop a movie download. media-bridge treats "unmonitored with no file" as
+def media_cancel(args, user):
+    """Stop one of the caller's own movie downloads. media-bridge treats "unmonitored with no file" as
     cancelled and flips the row itself, so this only has to tell Radarr."""
     rid = str(args.get("request_id") or "")
     if not re.fullmatch(r"[0-9a-f-]{36}", rid):
         raise Refused("request_id must be a media request id")
-    code, rows = sb("GET", f"media_requests?id=eq.{rid}&user_id=eq.{OWNER}&select=id,title,media_type,status,detail")
+    code, rows = sb("GET", f"media_requests?id=eq.{rid}&user_id=eq.{user}&select=id,title,media_type,status,detail")
     if code != 200 or not rows:
         raise Refused("no such download request")
     r = rows[0]
@@ -376,7 +377,8 @@ def run(row):
             raise Refused(f"unknown command {kind!r}")
         if not isinstance(args, dict):
             raise Refused("args must be an object")
-        result = fn(args)
+        # media_cancel acts on the caller's own request, so it needs to know who asked.
+        result = fn(args, row["user_id"]) if kind == "media_cancel" else fn(args)
         _finish(row["id"], "done", result)
         log(f"{kind} done")
     except Refused as e:
@@ -388,7 +390,7 @@ def run(row):
 
 
 def tick(pool):
-    code, rows = sb("GET", f"box_commands?status=eq.pending&user_id=eq.{OWNER}&order=created_at.asc&limit=10")
+    code, rows = sb("GET", f"box_commands?status=eq.pending&user_id=in.({','.join(OWNERS)})&order=created_at.asc&limit=10")
     if code != 200 or not isinstance(rows, list):
         raise RuntimeError(f"poll {code}: {str(rows)[:160]}")
     now = datetime.now(timezone.utc)
@@ -407,7 +409,7 @@ def tick(pool):
 
 
 if __name__ == "__main__":
-    log(f"chat-bridge up: poll {POLL}s, max age {MAX_AGE}s, handlers {', '.join(HANDLERS)}")
+    log(f"chat-bridge up: {len(OWNERS)} user(s), poll {POLL}s, max age {MAX_AGE}s, handlers {', '.join(HANDLERS)}")
     pool = ThreadPoolExecutor(max_workers=4)
     fails = 0
     while True:
