@@ -1,0 +1,31 @@
+# ~/.config/systemd/user/chat-bridge.service
+#
+# Drains the Supabase box_commands outbox: chat-triggered podcast, smart-home
+# and download-cancel commands from the suite-mcp connector.
+#
+# USER unit (no sudo on this box unattended; lingering is already on).
+# Supabase + Radarr credentials are reused from media-bridge's env file.
+#
+# Install / redeploy:
+#   mkdir -p ~/apps/chat-bridge ~/.config/systemd/user
+#   cp chat_bridge.py ~/apps/chat-bridge/
+#   cp chat-bridge.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now chat-bridge
+#   systemctl --user restart chat-bridge      # after editing chat_bridge.py
+# Logs: journalctl --user -u chat-bridge -n 50
+[Unit]
+Description=chat-bridge: box_commands -> podfeed / Home Assistant / Radarr
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/apps/chat-bridge
+EnvironmentFile=%h/media-bridge/bridge.env
+Environment=CHAT_BRIDGE_OWNER=24c79501-4011-46c9-a3d3-a716d732d69c
+ExecStart=/usr/bin/python3 %h/apps/chat-bridge/chat_bridge.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -246,9 +246,9 @@ const ops: Record<string, (a: any) => Promise<any>> = {
   // purpose: the bridge trusts an id blindly, so a wrong one from the model
   // would download the wrong film. Without one it matches on title + year and
   // refuses a guess. An id Cue's own enrichment stored is passed through.
-  async cue_push({ title, type, year, season }) {
-    const media = type === 'tv' ? 'tv' : type === 'movie' || !type ? 'movie' : null
-    if (!media) throw new Error('Only movies and TV shows can be downloaded.')
+  async cue_push({ title, type, year, season, author }) {
+    const media = ['tv', 'book'].includes(type) ? type : type === 'movie' || !type ? 'movie' : null
+    if (!media) throw new Error('Only movies, TV shows and books can be downloaded.')
     const added = await ops.cue_add({ title, type: media, year })
     if (!added.id) throw new Error('Could not find or create the Cue item.')
     const { data: rec, error: recErr } = await admin.from('recommendations')
@@ -259,6 +259,7 @@ const ops: Record<string, (a: any) => Promise<any>> = {
     const tmdb = Number(ext.tmdb_id)
     const y = Number(year) || Number(rec.year) || Number(ext.release_year) || Number(ext.first_air_year) || null
     // Number(null) is 0, which Sonarr reads as Specials; null = whole show.
+    const bookAuthor = String(author || ext.author || '').trim()
     const s = media === 'tv' && season !== null && season !== undefined && season !== '' &&
       Number.isInteger(Number(season)) ? Number(season) : null
 
@@ -276,10 +277,13 @@ const ops: Record<string, (a: any) => Promise<any>> = {
     const { data: row, error } = await admin.from('media_requests').insert({
       user_id: OWNER_ID,
       media_type: media,
-      tmdb_id: Number.isInteger(tmdb) && tmdb > 0 ? tmdb : null,
+      tmdb_id: media !== 'book' && Number.isInteger(tmdb) && tmdb > 0 ? tmdb : null,
       title: rec.title,
       year: y,
       season: s,
+      // Books have no tmdb id; the bridge's book resolver reads the author
+      // from detail, exactly as Cue's own push packs it.
+      detail: media === 'book' && bookAuthor ? JSON.stringify({ author: bookAuthor }) : null,
       status: 'pending',
       rec_id: rec.id,
       source_app: 'cue',
@@ -302,6 +306,166 @@ const ops: Record<string, (a: any) => Promise<any>> = {
       requested_at: r.requested_at, ...pushShape(r),
     }))
   },
+
+  // Movies only: the bridge has no cancel path for books, and unmonitoring a
+  // whole series to stop one season is not what "cancel" means for TV.
+  async cue_cancel_download({ title }) {
+    if (!title) throw new Error('title is required')
+    const { data, error } = await admin.from('media_requests').select('id,title,media_type,status')
+      .eq('user_id', OWNER_ID).ilike('title', like(title))
+      .in('status', ['pending', 'added', 'downloading', 'choosing', 'watching'])
+      .order('requested_at', { ascending: false }).limit(5)
+    must(error)
+    if (!data?.length) throw new Error(`No active download matching "${title}".`)
+    if (data.length > 1) {
+      return { ok: false, result: 'More than one active download matches; use the exact title.', matches: data.map((r: any) => r.title) }
+    }
+    return box('media_cancel', { request_id: data[0].id })
+  },
+
+  // ---------- Podcasts (ad-free feed on the home server) ----------
+  podcast_add: ({ url, mode }) => box('podcast_add', { url, mode: mode || 'episode' }, 50_000),
+  podcast_status: ({ limit }) => box('podcast_status', { limit }),
+  podcast_shows: () => box('podcast_shows', {}),
+  podcast_unfollow: ({ show }) => box('podcast_unfollow', { show }),
+
+  // ---------- Smart home (Home Assistant on the home server) ----------
+  home_state: ({ q, kind }) => box('home_state', { q, kind }),
+  home_set: ({ entity_id, action, brightness_pct, temperature, mode, position }) =>
+    box('home_set', { entity_id, action, brightness_pct, temperature, mode, position }),
+
+  // ---------- Rounds (read only) ----------
+  // No add tool on purpose: the app resolves a Google place id in the browser,
+  // and a row without one never gets hours, routing or happy-hour data.
+  async rounds_list({ status, tag, q, hood, happy_hour_only, limit }) {
+    let query = admin.from('rounds_places')
+      .select('name,hood,kind,note,status,tags,lists,rec_by,l_stop,moped_min,happy_hour,links,created_at')
+      .eq('owner_id', OWNER_ID).order('created_at', { ascending: false }).limit(clampLimit(limit, 25, 100))
+    if (status) query = query.eq('status', status)
+    if (tag) query = query.contains('tags', [String(tag).toLowerCase()])
+    if (hood) query = query.ilike('hood', like(hood))
+    if (happy_hour_only) query = query.not('happy_hour', 'is', null)
+    if (q) query = query.or(['name', 'kind', 'note', 'hood'].map((c) => `${c}.ilike.${orLike(q)}`).join(','))
+    const { data, error } = await query; must(error)
+    return (data || []).map((r: any) => ({
+      name: r.name, neighborhood: r.hood || null, kind: r.kind || null, why: r.note || null,
+      status: r.status, tags: r.tags || [], lists: r.lists || [], recommended_by: r.rec_by || null,
+      l_stop: r.l_stop, moped_min: r.moped_min, happy_hour: r.happy_hour,
+      maps: r.links?.maps ?? null, added: r.created_at?.slice(0, 10),
+    }))
+  },
+
+  // ---------- Sip (read only) ----------
+  // No write tools on purpose: the app fills the palate axes with a model
+  // lookup before insert, and wine ratings sync out to wine.com.
+  async sip_list({ category, status, q, limit }) {
+    let query = admin.from('sip_tastings')
+      .select('category,name,producer,style,origin,abv,rating,notes,tasted_on,created_at')
+      .eq('user_id', OWNER_ID).limit(clampLimit(limit, 25, 100))
+    if (category) query = query.eq('category', category)
+    if (status === 'to_try') query = query.is('rating', null).order('created_at', { ascending: false })
+    else if (status === 'tried') query = query.not('rating', 'is', null).order('rating', { ascending: false })
+    else query = query.order('created_at', { ascending: false })
+    if (q) query = query.or(['name', 'producer', 'style', 'origin'].map((c) => `${c}.ilike.${orLike(q)}`).join(','))
+    const { data, error } = await query; must(error)
+    return data || []
+  },
+
+  // ---------- Tide ----------
+  // Drinks go through Tide's own drink-log function, never a direct insert:
+  // it owns the session, the double-tap guard, the BAC readout and the alerts.
+  async tide_drink({ action, type, count }) {
+    const a = ['log', 'undo', 'status', 'end'].includes(action) ? action : 'log'
+    const body: Record<string, unknown> = { action: a, format: 'json' }
+    if (a === 'log') {
+      body.type = ['beer', 'wine', 'spirits', 'cocktail', 'shot'].includes(type) ? type : 'standard'
+      const n = Number(count)
+      if (Number.isInteger(n) && n > 1) body.count = Math.min(n, 6)
+    }
+    const res = await fetch(`${SUPABASE_URL}/functions/v1/drink-log`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-tide-token': Deno.env.get('TIDE_DRINK_TOKEN') || '' },
+      body: JSON.stringify(body),
+    })
+    const out = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(out?.error || `drink-log ${res.status}`)
+    return out
+  },
+  async tide_log_water({ ml }) {
+    const q = Number(ml)
+    if (!(q > 0 && q <= 5000)) throw new Error('ml must be between 1 and 5000')
+    const { error } = await admin.from('tide_intake_logs').insert({
+      user_id: OWNER_ID, category: 'water', quantity: q, unit: 'ml',
+      logged_at: new Date().toISOString(), log_date: tideDay(),
+    })
+    must(error)
+    return { ok: true, result: `Tide: ${q} ml water logged` }
+  },
+  async tide_log_food({ name, kcal, protein_g, carbs_g, fat_g }) {
+    const n = String(name || '').trim()
+    const k = Number(kcal)
+    if (!n) throw new Error('name is required')
+    if (!(k >= 0 && k <= 10000)) throw new Error('kcal is required (estimate it if Nate did not say)')
+    const g = (v: unknown) => (v === null || v === undefined || v === '' || !(Number(v) >= 0) ? null : Number(v))
+    const { error } = await admin.from('tide_intake_logs').insert({
+      user_id: OWNER_ID, category: 'food', item_type: n, quantity: k, unit: 'kcal',
+      logged_at: new Date().toISOString(), log_date: tideDay(),
+      metadata: { kcal: k, protein_g: g(protein_g), carbs_g: g(carbs_g), fat_g: g(fat_g), source: 'claude' },
+    })
+    must(error)
+    return { ok: true, result: `Tide: ${n} (${k} kcal) logged` }
+  },
+  async tide_today() {
+    const day = tideDay()
+    const [intake, drinks] = await Promise.all([
+      admin.from('tide_intake_logs').select('category,item_type,quantity,unit,metadata,logged_at')
+        .eq('user_id', OWNER_ID).eq('log_date', day).order('logged_at', { ascending: true }),
+      admin.from('tide_indulge_entries').select('drink_type,standard_units,entry_at')
+        .eq('user_id', OWNER_ID).eq('kind', 'alcohol').eq('log_date', day).order('entry_at', { ascending: true }),
+    ])
+    must(intake.error); must(drinks.error)
+    const rows = intake.data || []
+    const sum = (cat: string) => rows.filter((r: any) => r.category === cat).reduce((t: number, r: any) => t + (Number(r.quantity) || 0), 0)
+    const food = rows.filter((r: any) => r.category === 'food')
+    const macro = (k: string) => Math.round(food.reduce((t: number, r: any) => t + (Number(r.metadata?.[k]) || 0), 0))
+    return {
+      date: day,
+      water_ml: sum('water'), caffeine_mg: sum('caffeine'), food_kcal: sum('food'),
+      protein_g: macro('protein_g'), carbs_g: macro('carbs_g'), fat_g: macro('fat_g'),
+      meals: food.map((r: any) => ({ name: r.item_type, kcal: r.quantity })),
+      drinks: (drinks.data || []).length,
+      drink_units: Number((drinks.data || []).reduce((t: number, r: any) => t + (Number(r.standard_units) || 0), 0).toFixed(1)),
+    }
+  },
+}
+
+// Tide's day rolls over at 5am New York time (index.html todayISO), so a
+// midnight snack still counts toward the evening it belongs to.
+function tideDay() {
+  const d = new Date(Date.now() - 5 * 3600 * 1000)
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(d)
+}
+
+// like() for use inside a PostgREST or=(...) list, where commas and parens
+// would otherwise split or close the filter.
+const orLike = (s: string) => `"${like(s).replace(/"/g, '')}"`
+
+// Queue a command for the chat-bridge daemon on the home server and wait for
+// its answer. claude.ai cannot reach the box, so this row is the only road in;
+// the daemon runs a fixed allowlist of handlers and refuses anything else.
+async function box(kind: string, args: Record<string, unknown>, waitMs = 30_000) {
+  const clean = Object.fromEntries(Object.entries(args).filter(([, v]) => v !== undefined && v !== null && v !== ''))
+  const { data: row, error } = await admin.from('box_commands')
+    .insert({ user_id: OWNER_ID, kind, args: clean }).select('id').single()
+  must(error)
+  const until = Date.now() + waitMs
+  while (Date.now() < until) {
+    await new Promise((r) => setTimeout(r, 700))
+    const { data } = await admin.from('box_commands').select('status,result').eq('id', row!.id).single()
+    if (data?.status === 'done') return data.result
+    if (data?.status === 'failed') throw new Error(data.result?.error || 'the home server could not do that')
+  }
+  return { ok: false, pending: true, result: 'The home server has not answered yet. It may be offline, or still working on it.' }
 }
 
 // detail is JSON on current rows, a plain string on legacy ones, or null.
@@ -331,8 +495,21 @@ const TOOLS = [
   { name: 'cue_add', description: "Add a movie, show, book, podcast, album, article or video to Nate's Cue watch/read list. Resolve vague requests (\"the new Jason Bateman movie\") to the exact title first, with a web search if needed, and pass year when known. Already-listed titles are reported, not duplicated. Cue fills in poster and synopsis itself.", inputSchema: S({ title: str, type: MEDIA, year: num, recommended_by: { type: 'string', description: 'Who recommended it, if Nate says.' } }, ['title', 'type']) },
   { name: 'cue_search', description: "Search Nate's Cue list by title, any status (queued, active, done). Use before cue_add to check, or to answer \"did I already watch X\".", inputSchema: S({ q: str, limit: num }, ['q']) },
   { name: 'cue_list', description: "List Cue items. status: queued (the backlog, default), active (in progress), done, or all. up_next_only returns Nate's ranked Up Next shortlist (defaults to everything not finished).", inputSchema: S({ status: { type: 'string', enum: ['queued', 'active', 'done', 'all'] }, type: MEDIA, up_next_only: bool, limit: num }) },
-  { name: 'cue_push', description: "Download a movie or TV show to Nate's home media server (\"download Die Hard 2\", \"get season 2 of Severance\"). Adds it to Cue if it is not there, then queues the download; the server finds a copy and it appears in Jellyfin, usually within 10 to 20 minutes. Resolve the exact title first and always pass year. For TV, season is one season number; omit it for the whole show. A title already requested is reported, not queued twice. Check progress with cue_downloads.", inputSchema: S({ title: str, type: { type: 'string', enum: ['movie', 'tv'] }, year: num, season: num }, ['title', 'type']) },
+  { name: 'cue_push', description: "Download a movie, TV show or book to Nate's home media server (\"download Die Hard 2\", \"get season 2 of Severance\", \"download the book Project Hail Mary\"). Adds it to Cue if it is not there, then queues the download; a movie or show appears in Jellyfin, usually within 10 to 20 minutes. A book is fetched as both ebook and audiobook and delivered the way Cue is set up to (Kindle by default); pass author for books. Resolve the exact title first and always pass year. For TV, season is one season number; omit it for the whole show. A title already requested is reported, not queued twice. Check progress with cue_downloads.", inputSchema: S({ title: str, type: { type: 'string', enum: ['movie', 'tv', 'book'] }, year: num, season: num, author: { type: 'string', description: 'Books only: the author, which the book search needs.' } }, ['title', 'type']) },
   { name: 'cue_downloads', description: "Status of recent downloads pushed from Cue, newest first: pending, added (searching), downloading (with pct and eta), downloaded, failed (with message), watching (waiting for a release). Filter by title substring q.", inputSchema: S({ q: str, limit: num }) },
+  { name: 'cue_cancel_download', description: 'Stop a movie download that is still searching or downloading. Movies only. Give the title; it must match exactly one active download.', inputSchema: S({ title: str }, ['title']) },
+  { name: 'podcast_add', description: "Add to Nate's ad-free podcast feed from an Apple Podcasts, Spotify, YouTube or RSS link. mode episode (default) adds that one episode; show follows the show from now on; season grabs the current season. Ads are cut automatically and it lands in his podcast app. Needs a link: search the web for the episode or show link if Nate only gives a name.", inputSchema: S({ url: str, mode: { type: 'string', enum: ['episode', 'show', 'season'] } }, ['url']) },
+  { name: 'podcast_status', description: 'Recent episodes in the ad-free podcast feed, newest first: queued, done (with seconds of ads removed), failed or gave_up (with error).', inputSchema: S({ limit: num }) },
+  { name: 'podcast_shows', description: 'Podcast shows in the ad-free feed and which ones are followed.', inputSchema: S({}) },
+  { name: 'podcast_unfollow', description: 'Stop following a podcast show (existing episodes are kept). show is the exact name from podcast_shows.', inputSchema: S({ show: str }, ['show']) },
+  { name: 'home_state', description: "Read Nate's smart home: lights, plugs, ACs/thermostat and blinds with their entity_id and current state. Call this before home_set to get the exact entity_id. kind filters to light, switch, climate, cover, scene or script; q filters by name. Scenes and room-cleaning scripts are only listed when kind or q is given.", inputSchema: S({ q: str, kind: { type: 'string', enum: ['light', 'switch', 'climate', 'cover', 'scene', 'script', 'vacuum'] } }) },
+  { name: 'home_set', description: "Control one smart home device by entity_id from home_state. Lights and plugs: action on, off or toggle (brightness_pct 1-100 with on). ACs and thermostat: action off, or set with mode (cool, heat, auto, dry, fan_only, heat_cool) and/or temperature in Fahrenheit. Blinds: open, close, stop, or set with position 0-100. Scenes and script.clean_* (robot vacuum a room): activate. Vacuum: dock or stop. Do what Nate asked on the device he named; do not change other devices.", inputSchema: S({ entity_id: str, action: { type: 'string', enum: ['on', 'off', 'toggle', 'open', 'close', 'stop', 'set', 'activate', 'dock'] }, brightness_pct: num, temperature: num, mode: str, position: num }, ['entity_id', 'action']) },
+  { name: 'rounds_list', description: "Read Rounds, Nate and Amanda's places list (restaurants and bars). status: want (to try, the default view in the app), fav, tried or pass. tag is one occasion tag such as date, cocktails, jazz, brunch, patio, wine, pizza. Also filter by neighborhood (hood), text q, or happy_hour_only. Read only: places are added in the app.", inputSchema: S({ status: { type: 'string', enum: ['want', 'fav', 'tried', 'pass'] }, tag: str, q: str, hood: str, happy_hour_only: bool, limit: num }) },
+  { name: 'sip_list', description: "Read Sip, Nate's drinks log. status to_try (saved, not yet rated) or tried (rated, best first). category is wine, beer or spirit. Read only.", inputSchema: S({ category: str, status: { type: 'string', enum: ['to_try', 'tried'] }, q: str, limit: num }) },
+  { name: 'tide_drink', description: "Tide alcohol log. action log (default) records a drink: type beer, wine, spirits, cocktail, shot, or standard when Nate does not say; count for several at once. undo removes the last one, status reads tonight's count and pace, end closes the session. Returns Tide's own readout; relay its message.", inputSchema: S({ action: { type: 'string', enum: ['log', 'undo', 'status', 'end'] }, type: { type: 'string', enum: ['standard', 'beer', 'wine', 'spirits', 'cocktail', 'shot'] }, count: num }) },
+  { name: 'tide_log_water', description: 'Log water in Tide, in millilitres (a glass is about 250, a bottle 500, 1 oz is 30).', inputSchema: S({ ml: num }, ['ml']) },
+  { name: 'tide_log_food', description: 'Log a meal or snack in Tide with calories, and macros in grams when known. Estimate kcal and macros from the description if Nate does not give numbers, and say that you estimated.', inputSchema: S({ name: str, kcal: num, protein_g: num, carbs_g: num, fat_g: num }, ['name', 'kcal']) },
+  { name: 'tide_today', description: "Today's Tide totals: water, caffeine, calories and macros, meals, and drinks. Tide's day runs 5am to 5am New York time.", inputSchema: S({}) },
 ]
 
 // ── auth helpers ──
@@ -354,7 +531,7 @@ async function handleRpc(msg: any) {
       protocolVersion: params?.protocolVersion || '2025-06-18',
       capabilities: { tools: {} },
       serverInfo: { name: 'suite', version: '0.1.0' },
-      instructions: "Nate's Stock (groceries, pantry, recipes) and Cue (watch/read list) apps. Act on plain requests like \"add bacon to Stock\" or \"add the new Jason Bateman movie to Cue\" without asking to confirm, then report the one-line result. \"Download <movie or show>\" means cue_push.",
+      instructions: "Nate's Stock (groceries, pantry, recipes), Cue (watch/read list and downloads), podcasts, smart home, Rounds (places), Sip (drinks) and Tide (intake) tools. Act on plain requests like \"add bacon to Stock\" or \"add the new Jason Bateman movie to Cue\" without asking to confirm, then report the one-line result. \"Download <movie, show or book>\" means cue_push. For smart home requests call home_state first to get the entity_id, then home_set.",
     })
   }
   if (method === 'ping') return reply({})
