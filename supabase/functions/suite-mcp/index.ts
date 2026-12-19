@@ -222,6 +222,77 @@ const ops: Record<string, (a: any, ctx: Ctx) => Promise<any>> = {
     }))
   },
 
+  // A full recipe, in the same shape Stock's own capture screen saves
+  // (stock src/app/capture.tsx persist + src/types Recipe). Stock structures a
+  // recipe with a model call before saving; here the chat model has already
+  // done that, so this only validates, shapes and inserts. Stock's sync pulls
+  // the new row on its next refresh.
+  async stock_add_recipe(a, _ctx) {
+    const title = String(a.title || '').trim()
+    if (!title) throw new Error('title is required')
+    const ings = (Array.isArray(a.ingredients) ? a.ingredients : []).filter((i: any) => i && String(i.name || '').trim())
+    const steps = (Array.isArray(a.steps) ? a.steps : []).filter((x: any) => x && String(x.body || '').trim())
+    if (!ings.length || !steps.length) throw new Error('A recipe needs ingredients and steps. For a bare idea use stock_add_idea.')
+    if (ings.length > 80 || steps.length > 60) throw new Error('Too many ingredients or steps for one recipe.')
+
+    let url = String(a.source_url || '').trim()
+    let host = ''
+    if (url) { try { host = new URL(url).hostname.replace(/^www\./i, '') } catch { url = '' } }
+    if (url && !/^https?:/i.test(url)) url = ''
+
+    // Already here? Same link, or same title. Reported, never doubled.
+    const { data: existing, error: findErr } = await admin.from('recipes').select('id,data')
+      .eq('user_id', OWNER_ID).or([`data->>title.ilike.${orLike(title).replace(/%/g, '')}`,
+        ...(url ? [`data->source->>url.eq."${url.replace(/"/g, '')}"`] : [])].join(',')).limit(1)
+    must(findErr)
+    if (existing?.[0]) {
+      return { ok: true, added: false, id: existing[0].id, result: `Stock: "${existing[0].data?.title}" is already in the recipe box` }
+    }
+
+    const rid = (pre: string) => `${pre}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
+    const n = (v: unknown) => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v))
+    const text = (v: unknown, max = 4000) => String(v ?? '').trim().slice(0, max)
+    const now = new Date().toISOString()
+    const nut = a.nutrition || {}
+    const hasNut = ['calories', 'protein', 'carbs', 'fat'].some((k) => n(nut[k]) !== null)
+    const serves = n(a.serves)
+    const mins = n(a.total_minutes)
+    const recipe: Record<string, unknown> = {
+      id: rid('rec'),
+      title: title.slice(0, 200),
+      source: url
+        ? {
+          type: /(^|\.)nytimes\.com$|(^|\.)nytcooking\.com$/i.test(host) ? 'nyt' : /(^|\.)(youtube\.com|youtu\.be)$/i.test(host) ? 'yt' : 'web',
+          url, name: text(a.source_name, 80) || host, ...(text(a.author, 80) ? { author: text(a.author, 80) } : {}),
+        }
+        : { type: 'mine', ...(text(a.source_name, 80) ? { name: text(a.source_name, 80) } : {}) },
+      status: 'active',
+      yield: { serves: serves && serves > 0 ? Math.round(serves) : 4, ...(mins && mins > 0 ? { totalMinutes: Math.round(mins) } : {}) },
+      ingredients: ings.map((i: any) => ({
+        id: rid('ing'), amount: n(i.amount), unit: text(i.unit, 20) || null,
+        canonicalName: text(i.name, 120).toLowerCase(),
+        ...(text(i.original_text, 300) ? { originalText: text(i.original_text, 300) } : {}),
+        ...(text(i.note, 200) ? { inlineNote: text(i.note, 200) } : {}),
+        modificationHistory: [],
+      })),
+      steps: steps.map((x: any, idx: number) => ({
+        id: rid('stp'), ordinal: idx + 1, title: text(x.title, 80) || `Step ${idx + 1}`, body: text(x.body),
+        parsedTimers: [], parsedAmounts: [], modificationHistory: [],
+      })),
+      tags: asList(a.tags).map((t) => t.toLowerCase().slice(0, 40)).slice(0, 12),
+      ...(text(a.notes) ? { myNotes: text(a.notes) } : {}),
+      ...(a.to_try ? { isToTry: true } : {}),
+      ...(/^https:\/\//i.test(String(a.image_url || '')) ? { imageUrl: String(a.image_url).slice(0, 600) } : {}),
+      ...(hasNut ? { nutrition: { per: 'serving', source: 'estimated',
+        ...Object.fromEntries(['calories', 'protein', 'carbs', 'fat'].filter((k) => n(nut[k]) !== null).map((k) => [k, n(nut[k])])) } } : {}),
+      createdAt: now, modifiedAt: now, cookCount: 0,
+    }
+    const { error } = await admin.from('recipes').insert({ id: recipe.id, user_id: OWNER_ID, data: recipe })
+    must(error)
+    return { ok: true, added: true, id: recipe.id,
+      result: `Stock: "${recipe.title}" saved (${ings.length} ingredients, ${steps.length} steps)${a.to_try ? ', marked To Try' : ''}` }
+  },
+
   // ---------- Cue ----------
   async cue_add({ title, type, year, recommended_by }, ctx) {
     const t = String(title || '').trim()
@@ -522,6 +593,15 @@ const TOOLS = [
   { name: 'stock_mark_low', description: 'Mark pantry items as running low in Stock (still have some, restock soon). Unknown items go on the shopping list.', inputSchema: S({ items: ITEMS }, ['items']) },
   { name: 'stock_add_staple', description: 'Make items standing pantry staples in Stock (always keep on hand). Use only when Nate says staple / always have.', inputSchema: S({ items: ITEMS }, ['items']) },
   { name: 'stock_add_idea', description: "Save a dish or recipe idea to Stock's Bench pipeline (\"Stock idea: steak butter\"). Not for groceries.", inputSchema: S({ title: str, note: str }, ['title']) },
+  { name: 'stock_add_recipe', description: "Save a complete recipe to the Stock recipe box (\"add this recipe to Stock\"). You structure it: read the whole recipe first (open the link, or use the text or photo given), then pass every ingredient and every step, not a summary. Ingredients: amount as a number (0.5, not \"1/2\"), unit (g, kg, ml, l, cup, tbsp, tsp, oz, lb, pc, or null), name normalized and lowercase (\"olive oil\"), original_text as written in the source. Steps: a 3 to 6 word title and the full instruction as body, in order. Pass source_url when it came from a link, serves, total_minutes, a few lowercase tags, and your best per-serving nutrition estimate. Set to_try when it is something to cook later. If the page cannot be read, say so and ask for the text instead of guessing a recipe. A recipe already in Stock is reported, not duplicated. For a bare dish idea with no recipe use stock_add_idea.", inputSchema: S({
+    title: str, serves: num, total_minutes: num, tags: { type: 'array', items: str },
+    ingredients: { type: 'array', items: S({ amount: { type: ['number', 'null'] }, unit: { type: ['string', 'null'] }, name: str, original_text: str, note: str }, ['name']) },
+    steps: { type: 'array', items: S({ title: str, body: str }, ['body']) },
+    source_url: str, source_name: { type: 'string', description: 'Site or publication, e.g. Serious Eats. Defaults to the link hostname.' }, author: str,
+    notes: { type: 'string', description: "Nate's or Amanda's own notes about the recipe, if they gave any." },
+    to_try: bool, image_url: str,
+    nutrition: S({ calories: num, protein: num, carbs: num, fat: num }),
+  }, ['title', 'ingredients', 'steps']) },
   { name: 'stock_shopping_list', description: "Read Stock's shopping list: items added to it plus pantry items marked low or out. Does not include ingredients for planned meals.", inputSchema: S({}) },
   { name: 'stock_pantry', description: "Read Stock's pantry (what Nate has at home). Filter by name substring q, status (fine|low|out), location, or staples_only.", inputSchema: S({ q: str, status: { type: 'string', enum: ['fine', 'low', 'out'] }, location: str, staples_only: bool, limit: num }) },
   { name: 'stock_find_recipe', description: "Search Nate's Stock recipe box by title words (q), by an ingredient, or favorites_only. Returns ingredients with amounts in grams where stored.", inputSchema: S({ q: str, ingredient: str, favorites_only: bool, limit: num }) },
