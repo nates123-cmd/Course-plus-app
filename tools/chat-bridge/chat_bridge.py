@@ -349,7 +349,207 @@ def media_cancel(args, user):
                        f"Cue shows it as Stopped within about 10 minutes."}
 
 
+# --------------------------------------------------------------------------- #
+# Notes + memory (Nate only)
+# --------------------------------------------------------------------------- #
+# Three plain-markdown folders on this box:
+#   memory  ~/.claude/projects/-home-nate/memory  Claude Code memory (Syncthing <-> Mac)
+#   vault   ~/vault                               Obsidian vault (Syncthing <-> Mac <-> iCloud <-> phone)
+#   apple   ~/notes-mirror                        Apple Notes, read-only nightly export from the Mac
+# Reads never leave these roots (realpath check). The only write is note_save,
+# into the vault, and it never overwrites: create refuses an existing file,
+# append adds a dated section to the end.
+NATE = os.environ.get("CHAT_BRIDGE_NATE") or (OWNERS[0] if OWNERS else "")
+ROOTS = {
+    "memory": os.path.expanduser(os.environ.get("MEMORY_DIR", "~/.claude/projects/-home-nate/memory")),
+    "vault": os.path.expanduser(os.environ.get("VAULT_DIR", "~/vault")),
+    "apple": os.path.expanduser(os.environ.get("APPLE_NOTES_DIR", "~/notes-mirror")),
+}
+PRIVATE = {"memory_search", "memory_read", "note_search", "note_read", "note_save"}
+_SKIP_DIRS = {".obsidian", ".stversions", ".stfolder", ".trash", ".git"}
+_BAD_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def _md_files(root):
+    if not os.path.isdir(root):
+        return
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
+        for fn in filenames:
+            if fn == "INDEX.md" and dirpath == root:
+                continue  # the Apple Notes mirror's table of contents matches everything
+            if fn.endswith(".md") and ".sync-conflict-" not in fn and not fn.startswith("."):
+                yield os.path.join(dirpath, fn)
+
+
+def _read_text(path, cap=400_000):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read(cap)
+
+
+def _front(text):
+    """name/description from a memory file's frontmatter, if it has one."""
+    out = {}
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        for line in text[3:end if end > 0 else 0].splitlines():
+            if ":" in line and not line.startswith(" "):
+                k, v = line.split(":", 1)
+                out[k.strip()] = v.strip().strip("\"'")
+    return out
+
+
+def _words(q):
+    w = [x for x in re.findall(r"[\w'’-]+", str(q or "").lower()) if len(x) > 1]
+    if not w:
+        raise Refused("q needs at least one word to search for")
+    return w[:12]
+
+
+def _search(sources, q, limit):
+    words = _words(q)
+    limit = max(1, min(int(limit or 8), 25))
+    hits = []
+    for src in sources:
+        root = ROOTS[src]
+        for path in _md_files(root):
+            try:
+                text = _read_text(path)
+            except OSError:
+                continue
+            rel = os.path.relpath(path, root)
+            low, name = text.lower(), rel.lower()
+            present = [w for w in words if w in low or w in name]
+            if not present:
+                continue
+            score = sum(low.count(w) + 8 * name.count(w) for w in present) + 25 * len(present)
+            fm = _front(text) if src == "memory" else {}
+            body = text
+            if text.startswith("---"):
+                end = text.find("\n---", 3)
+                body = text[end + 4:] if end > 0 else text
+            snippets = []
+            for line in body.splitlines():
+                ll = line.lower()
+                if any(w in ll for w in words) and line.strip() and not line.startswith("---"):
+                    snippets.append(line.strip()[:220])
+                    if len(snippets) == 3:
+                        break
+            hits.append({
+                "all_words": len(present) == len(words), "score": score,
+                "path": f"{src}/{rel}", "title": fm.get("name") or os.path.splitext(os.path.basename(rel))[0],
+                **({"description": fm["description"][:300]} if fm.get("description") else {}),
+                "modified": datetime.fromtimestamp(os.path.getmtime(path), timezone.utc).date().isoformat(),
+                "snippets": snippets,
+            })
+    # Notes that contain every word first, then by score.
+    hits.sort(key=lambda h: (not h["all_words"], -h["score"]))
+    for h in hits:
+        h.pop("score")
+    return {"results": hits[:limit], "total_matches": len(hits)}
+
+
+def _resolve(path, allowed):
+    """'vault/Claude/x.md' -> absolute path, refusing anything outside its root."""
+    src, _, rel = str(path or "").strip().lstrip("/").partition("/")
+    if src not in allowed or not rel:
+        raise Refused(f"path must start with one of: {', '.join(s + '/' for s in allowed)}")
+    if not rel.endswith(".md"):
+        rel += ".md"
+    root = os.path.realpath(ROOTS[src])
+    full = os.path.realpath(os.path.join(root, rel))
+    if not full.startswith(root + os.sep):
+        raise Refused("path is outside the notes folders")
+    return src, full
+
+
+def _read(src, full, cap=30_000):
+    if not os.path.isfile(full):
+        raise Refused("no such note. Search first and pass the path exactly as returned")
+    text = _read_text(full, cap + 1)
+    return {"path": f"{src}/{os.path.relpath(full, os.path.realpath(ROOTS[src]))}",
+            "modified": datetime.fromtimestamp(os.path.getmtime(full), timezone.utc).isoformat(timespec="minutes"),
+            "truncated": len(text) > cap, "content": text[:cap]}
+
+
+def memory_search(args):
+    return _search(["memory"], args.get("q"), args.get("limit"))
+
+
+def memory_read(args):
+    name = str(args.get("name") or "").strip()
+    if name.startswith("memory/"):
+        name = name[len("memory/"):]
+    if not name or "/" in name:
+        raise Refused("name is a memory file name from memory_search, e.g. project_stoop_light.md")
+    return _read(*_resolve("memory/" + name, ("memory",)))
+
+
+def note_search(args):
+    src = str(args.get("source") or "all").lower()
+    sources = {"all": ["vault", "apple"], "obsidian": ["vault"], "vault": ["vault"], "apple": ["apple"]}.get(src)
+    if not sources:
+        raise Refused("source must be all, obsidian or apple")
+    return _search(sources, args.get("q"), args.get("limit"))
+
+
+def note_read(args):
+    return _read(*_resolve(args.get("path"), ("vault", "apple")))
+
+
+def _clean_segment(s, max_len):
+    s = _BAD_NAME.sub("-", str(s or "")).strip().strip(".").strip()
+    return re.sub(r"\s+", " ", s)[:max_len].strip()
+
+
+def note_save(args):
+    title = _clean_segment(args.get("title"), 100)
+    body = str(args.get("body") or "").strip()
+    mode = str(args.get("mode") or "create").lower()
+    if not title:
+        raise Refused("title is required")
+    if not body:
+        raise Refused("body is required")
+    if len(body) > 60_000:
+        raise Refused("body is too long for one note (60k characters max)")
+    if mode not in ("create", "append"):
+        raise Refused("mode must be create or append")
+    folder = "/".join(p for p in (_clean_segment(x, 60) for x in str(args.get("folder") or "Claude").split("/")) if p) or "Claude"
+    vault = os.path.realpath(ROOTS["vault"])
+    if not os.path.isdir(vault):
+        raise RuntimeError("the Obsidian vault is not on the home server yet")
+    d = os.path.realpath(os.path.join(vault, folder))
+    if not (d == vault or d.startswith(vault + os.sep)):
+        raise Refused("folder is outside the vault")
+    full = os.path.join(d, title + ".md")
+    rel = os.path.relpath(full, vault)
+    now = datetime.now(timezone.utc).astimezone()
+    try:
+        from zoneinfo import ZoneInfo
+        now = datetime.now(ZoneInfo("America/New_York"))
+    except Exception:
+        pass
+    stamp = now.strftime("%Y-%m-%d %-I:%M %p")
+    if os.path.exists(full):
+        if mode != "append":
+            raise Refused(f"a note named {rel!r} already exists. Use mode append to add to it, or another title")
+        with open(full, "a", encoding="utf-8") as f:
+            f.write(f"\n\n## {stamp}\n\n{body}\n")
+        return {"message": f"Appended to Obsidian note {rel}", "path": f"vault/{rel}"}
+    os.makedirs(d, exist_ok=True)
+    tmp = full + ".tmp-chat-bridge"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(f"---\ncreated: {now.strftime('%Y-%m-%d %H:%M')}\nsource: claude\n---\n\n{body}\n")
+    os.replace(tmp, full)
+    return {"message": f"Saved Obsidian note {rel}", "path": f"vault/{rel}"}
+
+
 HANDLERS = {
+    "memory_search": memory_search,
+    "memory_read": memory_read,
+    "note_search": note_search,
+    "note_read": note_read,
+    "note_save": note_save,
     "podcast_add": podcast_add,
     "podcast_status": podcast_status,
     "podcast_shows": podcast_shows,
@@ -377,6 +577,9 @@ def run(row):
             raise Refused(f"unknown command {kind!r}")
         if not isinstance(args, dict):
             raise Refused("args must be an object")
+        # Memory and notes are Nate's alone, whoever else the household lets in.
+        if kind in PRIVATE and (not NATE or row["user_id"] != NATE):
+            raise Refused("notes and memory are only available to Nate")
         # media_cancel acts on the caller's own request, so it needs to know who asked.
         result = fn(args, row["user_id"]) if kind == "media_cancel" else fn(args)
         _finish(row["id"], "done", result)

@@ -45,7 +45,7 @@ const admin = createClient(SUPABASE_URL, SERVICE_KEY, { auth: { persistSession: 
 // tools keep using OWNER_ID for everyone; Cue, downloads and Tide are personal
 // and use ctx.uid.
 type Ctx = { uid: string; email: string; owner: boolean }
-const OWNER_ONLY_TOOLS = ['tide_drink']
+const OWNER_ONLY_TOOLS = ['tide_drink', 'memory_search', 'memory_read', 'note_search', 'note_read', 'note_save']
 const members = new Map<string, { ctx: Ctx | null; at: number }>()
 async function ctxForEmail(raw: string | null | undefined): Promise<Ctx | null> {
   const email = String(raw || '').trim().toLowerCase()
@@ -428,6 +428,14 @@ const ops: Record<string, (a: any, ctx: Ctx) => Promise<any>> = {
 
   // ---------- Smart home (Home Assistant on the home server) ----------
   home_state: ({ q, kind }, ctx) => box(ctx, 'home_state', { q, kind }),
+  // Notes + memory live as markdown on the home server (Claude Code memory,
+  // the Obsidian vault, the nightly Apple Notes export); chat-bridge searches,
+  // reads and writes them there. Nate only, enforced here and on the box.
+  memory_search: ({ q, limit }, ctx) => box(ctx, 'memory_search', { q, limit }),
+  memory_read: ({ name }, ctx) => box(ctx, 'memory_read', { name }),
+  note_search: ({ q, source, limit }, ctx) => box(ctx, 'note_search', { q, source, limit }),
+  note_read: ({ path }, ctx) => box(ctx, 'note_read', { path }),
+  note_save: ({ title, body, folder, mode }, ctx) => box(ctx, 'note_save', { title, body, folder, mode }),
   home_set: ({ entity_id, action, brightness_pct, temperature, mode, position }, ctx) =>
     box(ctx, 'home_set', { entity_id, action, brightness_pct, temperature, mode, position }),
 
@@ -623,6 +631,11 @@ const TOOLS = [
   { name: 'tide_log_water', description: 'Log water in Tide, in millilitres (a glass is about 250, a bottle 500, 1 oz is 30).', inputSchema: S({ ml: num }, ['ml']) },
   { name: 'tide_log_food', description: 'Log a meal or snack in Tide with calories, and macros in grams when known. Estimate kcal and macros from the description if Nate does not give numbers, and say that you estimated.', inputSchema: S({ name: str, kcal: num, protein_g: num, carbs_g: num, fat_g: num }, ['name', 'kcal']) },
   { name: 'tide_today', description: "Today's Tide totals: water, caffeine, calories and macros, meals, and drinks. Tide's day runs 5am to 5am New York time.", inputSchema: S({}) },
+  { name: 'memory_search', description: "Search Nate's Claude Code memory: the facts, decisions, project state and landmines his Claude Code sessions have saved (home server, apps, trips, purchases, people, health plans, past debates). Use whenever Nate says \"pull up the memory of X\", \"what did we decide about X\", \"where did we get to on X\", or asks about one of his own projects, purchases or plans you don't already know. Plain words, not a sentence (\"junk lot\", \"bonsai\", \"AC covers\"). Returns file names with a one-line description and matching lines; open the best one with memory_read before answering.", inputSchema: S({ q: str, limit: num }, ['q']) },
+  { name: 'memory_read', description: 'Read one Claude Code memory file in full by its name from memory_search (e.g. project_stoop_light.md). Memories can be out of date: say when one looks stale.', inputSchema: S({ name: str }, ['name']) },
+  { name: 'note_search', description: "Search Nate's notes: his Obsidian vault and his Apple Notes (a read-only copy refreshed nightly from his Mac). source: all (default), obsidian or apple. Plain words. Returns paths, titles and matching lines; open one with note_read.", inputSchema: S({ q: str, source: { type: 'string', enum: ['all', 'obsidian', 'apple'] }, limit: num }, ['q']) },
+  { name: 'note_read', description: 'Read one note in full by the path note_search returned (starts with vault/ or apple/).', inputSchema: S({ path: str }, ['path']) },
+  { name: 'note_save', description: "Save a note to Nate's Obsidian vault (\"save this to a note\", \"note this\", \"put that in my notes\"). It syncs to Obsidian on his phone and Mac. Write it ready to read later: a clear title, markdown body with the real content (amounts, links, search terms, steps), not a summary of the chat. Recipe and drink amounts in grams with volume in parentheses. folder defaults to Claude; use a subfolder like Cooking, Travel or Home when it fits. mode create (default) refuses an existing title; to add to a note Nate already has, note_search first, then mode append with that exact title and folder. Apple Notes cannot be written from here; new notes go to Obsidian.", inputSchema: S({ title: str, body: str, folder: str, mode: { type: 'string', enum: ['create', 'append'] } }, ['title', 'body']) },
 ]
 
 // ── auth helpers ──
@@ -644,7 +657,7 @@ async function handleRpc(msg: any, ctx: Ctx) {
       protocolVersion: params?.protocolVersion || '2025-06-18',
       capabilities: { tools: {} },
       serverInfo: { name: 'suite', version: '0.1.0' },
-      instructions: `Signed in as ${ctx.owner ? 'Nate' : ctx.email + ', a member of Nate\'s household'}. Tools for the household's apps: Stock (groceries, pantry, recipes), Rounds (places), podcasts and smart home are shared by the household; the Cue list, downloads and Tide belong to the signed-in person, so where a tool description says Nate it means whoever is signed in. ` + "Act on plain requests like \"add bacon to Stock\" or \"add the new Jason Bateman movie to Cue\" without asking to confirm, then report the one-line result. \"Download <movie, show or book>\" means cue_push. For smart home requests call home_state first to get the entity_id, then home_set.",
+      instructions: `Signed in as ${ctx.owner ? 'Nate' : ctx.email + ', a member of Nate\'s household'}. Tools for the household's apps: Stock (groceries, pantry, recipes), Rounds (places), podcasts and smart home are shared by the household; the Cue list, downloads and Tide belong to the signed-in person, so where a tool description says Nate it means whoever is signed in. ` + "Act on plain requests like \"add bacon to Stock\" or \"add the new Jason Bateman movie to Cue\" without asking to confirm, then report the one-line result. \"Download <movie, show or book>\" means cue_push. For smart home requests call home_state first to get the entity_id, then home_set." + (ctx.owner ? " Nate's own context lives behind memory_search (decisions, project state, plans from his Claude Code sessions) and note_search (Obsidian + Apple Notes): check them before saying you don't know something about his life or projects, and use note_save when he asks to save or note something." : ""),
     })
   }
   if (method === 'ping') return reply({})
