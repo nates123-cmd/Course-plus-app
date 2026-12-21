@@ -45,7 +45,7 @@ const admin = createClient(SUPABASE_URL, SERVICE_KEY, { auth: { persistSession: 
 // tools keep using OWNER_ID for everyone; Cue, downloads and Tide are personal
 // and use ctx.uid.
 type Ctx = { uid: string; email: string; owner: boolean }
-const OWNER_ONLY_TOOLS = ['tide_drink']
+const OWNER_ONLY_TOOLS = ['tide_drink', 'memory_search', 'memory_read', 'note_search', 'note_read', 'note_save']
 const members = new Map<string, { ctx: Ctx | null; at: number }>()
 async function ctxForEmail(raw: string | null | undefined): Promise<Ctx | null> {
   const email = String(raw || '').trim().toLowerCase()
@@ -222,6 +222,77 @@ const ops: Record<string, (a: any, ctx: Ctx) => Promise<any>> = {
     }))
   },
 
+  // A full recipe, in the same shape Stock's own capture screen saves
+  // (stock src/app/capture.tsx persist + src/types Recipe). Stock structures a
+  // recipe with a model call before saving; here the chat model has already
+  // done that, so this only validates, shapes and inserts. Stock's sync pulls
+  // the new row on its next refresh.
+  async stock_add_recipe(a, _ctx) {
+    const title = String(a.title || '').trim()
+    if (!title) throw new Error('title is required')
+    const ings = (Array.isArray(a.ingredients) ? a.ingredients : []).filter((i: any) => i && String(i.name || '').trim())
+    const steps = (Array.isArray(a.steps) ? a.steps : []).filter((x: any) => x && String(x.body || '').trim())
+    if (!ings.length || !steps.length) throw new Error('A recipe needs ingredients and steps. For a bare idea use stock_add_idea.')
+    if (ings.length > 80 || steps.length > 60) throw new Error('Too many ingredients or steps for one recipe.')
+
+    let url = String(a.source_url || '').trim()
+    let host = ''
+    if (url) { try { host = new URL(url).hostname.replace(/^www\./i, '') } catch { url = '' } }
+    if (url && !/^https?:/i.test(url)) url = ''
+
+    // Already here? Same link, or same title. Reported, never doubled.
+    const { data: existing, error: findErr } = await admin.from('recipes').select('id,data')
+      .eq('user_id', OWNER_ID).or([`data->>title.ilike.${orLike(title).replace(/%/g, '')}`,
+        ...(url ? [`data->source->>url.eq."${url.replace(/"/g, '')}"`] : [])].join(',')).limit(1)
+    must(findErr)
+    if (existing?.[0]) {
+      return { ok: true, added: false, id: existing[0].id, result: `Stock: "${existing[0].data?.title}" is already in the recipe box` }
+    }
+
+    const rid = (pre: string) => `${pre}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
+    const n = (v: unknown) => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v))
+    const text = (v: unknown, max = 4000) => String(v ?? '').trim().slice(0, max)
+    const now = new Date().toISOString()
+    const nut = a.nutrition || {}
+    const hasNut = ['calories', 'protein', 'carbs', 'fat'].some((k) => n(nut[k]) !== null)
+    const serves = n(a.serves)
+    const mins = n(a.total_minutes)
+    const recipe: Record<string, unknown> = {
+      id: rid('rec'),
+      title: title.slice(0, 200),
+      source: url
+        ? {
+          type: /(^|\.)nytimes\.com$|(^|\.)nytcooking\.com$/i.test(host) ? 'nyt' : /(^|\.)(youtube\.com|youtu\.be)$/i.test(host) ? 'yt' : 'web',
+          url, name: text(a.source_name, 80) || host, ...(text(a.author, 80) ? { author: text(a.author, 80) } : {}),
+        }
+        : { type: 'mine', ...(text(a.source_name, 80) ? { name: text(a.source_name, 80) } : {}) },
+      status: 'active',
+      yield: { serves: serves && serves > 0 ? Math.round(serves) : 4, ...(mins && mins > 0 ? { totalMinutes: Math.round(mins) } : {}) },
+      ingredients: ings.map((i: any) => ({
+        id: rid('ing'), amount: n(i.amount), unit: text(i.unit, 20) || null,
+        canonicalName: text(i.name, 120).toLowerCase(),
+        ...(text(i.original_text, 300) ? { originalText: text(i.original_text, 300) } : {}),
+        ...(text(i.note, 200) ? { inlineNote: text(i.note, 200) } : {}),
+        modificationHistory: [],
+      })),
+      steps: steps.map((x: any, idx: number) => ({
+        id: rid('stp'), ordinal: idx + 1, title: text(x.title, 80) || `Step ${idx + 1}`, body: text(x.body),
+        parsedTimers: [], parsedAmounts: [], modificationHistory: [],
+      })),
+      tags: asList(a.tags).map((t) => t.toLowerCase().slice(0, 40)).slice(0, 12),
+      ...(text(a.notes) ? { myNotes: text(a.notes) } : {}),
+      ...(a.to_try ? { isToTry: true } : {}),
+      ...(/^https:\/\//i.test(String(a.image_url || '')) ? { imageUrl: String(a.image_url).slice(0, 600) } : {}),
+      ...(hasNut ? { nutrition: { per: 'serving', source: 'estimated',
+        ...Object.fromEntries(['calories', 'protein', 'carbs', 'fat'].filter((k) => n(nut[k]) !== null).map((k) => [k, n(nut[k])])) } } : {}),
+      createdAt: now, modifiedAt: now, cookCount: 0,
+    }
+    const { error } = await admin.from('recipes').insert({ id: recipe.id, user_id: OWNER_ID, data: recipe })
+    must(error)
+    return { ok: true, added: true, id: recipe.id,
+      result: `Stock: "${recipe.title}" saved (${ings.length} ingredients, ${steps.length} steps)${a.to_try ? ', marked To Try' : ''}` }
+  },
+
   // ---------- Cue ----------
   async cue_add({ title, type, year, recommended_by }, ctx) {
     const t = String(title || '').trim()
@@ -357,6 +428,29 @@ const ops: Record<string, (a: any, ctx: Ctx) => Promise<any>> = {
 
   // ---------- Smart home (Home Assistant on the home server) ----------
   home_state: ({ q, kind }, ctx) => box(ctx, 'home_state', { q, kind }),
+  // Memory and the nightly Apple Notes export live as markdown on the home
+  // server, where chat-bridge searches and reads them. Nate only, enforced here
+  // and on the box. note_save does not touch the box: it queues a row that an
+  // iPhone Shortcut turns into a real Apple Note (see functions/phone-notes).
+  memory_search: ({ q, limit }, ctx) => box(ctx, 'memory_search', { q, limit }),
+  memory_read: ({ name }, ctx) => box(ctx, 'memory_read', { name }),
+  note_search: ({ q, limit }, ctx) => box(ctx, 'note_search', { q, limit }),
+  note_read: ({ path }, ctx) => box(ctx, 'note_read', { path }),
+  async note_save(a, ctx) {
+    const title = String(a.title || '').replace(/\s+/g, ' ').trim().slice(0, 150)
+    let body = String(a.body || '').trim()
+    // The title becomes the note's first line; drop a repeat of it in the body.
+    const first = body.split('\n', 1)[0]
+    if (/^#\s/.test(first) && first.replace(/^#\s+/, '').trim().toLowerCase() === title.toLowerCase()) {
+      body = body.slice(first.length).trim()
+    }
+    if (!title || !body) throw new Error('title and body are both required')
+    if (body.length > 60_000) throw new Error('That is too long for one note (60,000 characters max).')
+    const { data, error } = await admin.from('phone_notes')
+      .insert({ user_id: ctx.uid, title, body }).select('id').single()
+    must(error)
+    return { ok: true, id: data!.id, status: 'queued', result: `"${title}" is queued for Apple Notes. It is created when the iPhone Shortcut next runs (on closing the Claude app).` }
+  },
   home_set: ({ entity_id, action, brightness_pct, temperature, mode, position }, ctx) =>
     box(ctx, 'home_set', { entity_id, action, brightness_pct, temperature, mode, position }),
 
@@ -522,6 +616,15 @@ const TOOLS = [
   { name: 'stock_mark_low', description: 'Mark pantry items as running low in Stock (still have some, restock soon). Unknown items go on the shopping list.', inputSchema: S({ items: ITEMS }, ['items']) },
   { name: 'stock_add_staple', description: 'Make items standing pantry staples in Stock (always keep on hand). Use only when Nate says staple / always have.', inputSchema: S({ items: ITEMS }, ['items']) },
   { name: 'stock_add_idea', description: "Save a dish or recipe idea to Stock's Bench pipeline (\"Stock idea: steak butter\"). Not for groceries.", inputSchema: S({ title: str, note: str }, ['title']) },
+  { name: 'stock_add_recipe', description: "Save a complete recipe to the Stock recipe box (\"add this recipe to Stock\"). You structure it: read the whole recipe first (open the link, or use the text or photo given), then pass every ingredient and every step, not a summary. Ingredients: amount as a number (0.5, not \"1/2\"), unit (g, kg, ml, l, cup, tbsp, tsp, oz, lb, pc, or null), name normalized and lowercase (\"olive oil\"), original_text as written in the source. Steps: a 3 to 6 word title and the full instruction as body, in order. Pass source_url when it came from a link, serves, total_minutes, a few lowercase tags, and your best per-serving nutrition estimate. Set to_try when it is something to cook later. If the page cannot be read, say so and ask for the text instead of guessing a recipe. A recipe already in Stock is reported, not duplicated. For a bare dish idea with no recipe use stock_add_idea.", inputSchema: S({
+    title: str, serves: num, total_minutes: num, tags: { type: 'array', items: str },
+    ingredients: { type: 'array', items: S({ amount: { type: ['number', 'null'] }, unit: { type: ['string', 'null'] }, name: str, original_text: str, note: str }, ['name']) },
+    steps: { type: 'array', items: S({ title: str, body: str }, ['body']) },
+    source_url: str, source_name: { type: 'string', description: 'Site or publication, e.g. Serious Eats. Defaults to the link hostname.' }, author: str,
+    notes: { type: 'string', description: "Nate's or Amanda's own notes about the recipe, if they gave any." },
+    to_try: bool, image_url: str,
+    nutrition: S({ calories: num, protein: num, carbs: num, fat: num }),
+  }, ['title', 'ingredients', 'steps']) },
   { name: 'stock_shopping_list', description: "Read Stock's shopping list: items added to it plus pantry items marked low or out. Does not include ingredients for planned meals.", inputSchema: S({}) },
   { name: 'stock_pantry', description: "Read Stock's pantry (what Nate has at home). Filter by name substring q, status (fine|low|out), location, or staples_only.", inputSchema: S({ q: str, status: { type: 'string', enum: ['fine', 'low', 'out'] }, location: str, staples_only: bool, limit: num }) },
   { name: 'stock_find_recipe', description: "Search Nate's Stock recipe box by title words (q), by an ingredient, or favorites_only. Returns ingredients with amounts in grams where stored.", inputSchema: S({ q: str, ingredient: str, favorites_only: bool, limit: num }) },
@@ -543,6 +646,11 @@ const TOOLS = [
   { name: 'tide_log_water', description: 'Log water in Tide, in millilitres (a glass is about 250, a bottle 500, 1 oz is 30).', inputSchema: S({ ml: num }, ['ml']) },
   { name: 'tide_log_food', description: 'Log a meal or snack in Tide with calories, and macros in grams when known. Estimate kcal and macros from the description if Nate does not give numbers, and say that you estimated.', inputSchema: S({ name: str, kcal: num, protein_g: num, carbs_g: num, fat_g: num }, ['name', 'kcal']) },
   { name: 'tide_today', description: "Today's Tide totals: water, caffeine, calories and macros, meals, and drinks. Tide's day runs 5am to 5am New York time.", inputSchema: S({}) },
+  { name: 'memory_search', description: "Search Nate's Claude Code memory: the facts, decisions, project state and landmines his Claude Code sessions have saved (home server, apps, trips, purchases, people, health plans, past debates). Use whenever Nate says \"pull up the memory of X\", \"what did we decide about X\", \"where did we get to on X\", or asks about one of his own projects, purchases or plans you don't already know. Plain words, not a sentence (\"junk lot\", \"bonsai\", \"AC covers\"). Returns file names with a one-line description and matching lines; open the best one with memory_read before answering.", inputSchema: S({ q: str, limit: num }, ['q']) },
+  { name: 'memory_read', description: 'Read one Claude Code memory file in full by its name from memory_search (e.g. project_stoop_light.md). Memories can be out of date: say when one looks stale.', inputSchema: S({ name: str }, ['name']) },
+  { name: 'note_search', description: "Search Nate's Apple Notes (a read-only copy refreshed nightly from his Mac, so notes from today may be missing). Plain words. Returns paths, titles and matching lines; open one with note_read.", inputSchema: S({ q: str, limit: num }, ['q']) },
+  { name: 'note_read', description: 'Read one Apple Note in full by the path note_search returned (starts with apple/).', inputSchema: S({ path: str }, ['path']) },
+  { name: 'note_save', description: "Save a new note to Apple Notes on Nate's iPhone (\"save this to a note\", \"note this\", \"put that in my notes\"), often to read offline on a plane. Write it to stand alone with no internet and no chat: a clear title, then a markdown body with the full content (amounts, steps, addresses, facts), not a summary and not just links. Do not repeat the title in the body. Recipe and drink amounts in grams with volume in parentheses. The note is queued, then his iPhone creates it when he closes the Claude app while online; say it is queued, not that it is already in Notes. Always makes a new note; it cannot edit or add to an existing one.", inputSchema: S({ title: str, body: str }, ['title', 'body']) },
 ]
 
 // ── auth helpers ──
@@ -564,7 +672,7 @@ async function handleRpc(msg: any, ctx: Ctx) {
       protocolVersion: params?.protocolVersion || '2025-06-18',
       capabilities: { tools: {} },
       serverInfo: { name: 'suite', version: '0.1.0' },
-      instructions: `Signed in as ${ctx.owner ? 'Nate' : ctx.email + ', a member of Nate\'s household'}. Tools for the household's apps: Stock (groceries, pantry, recipes), Rounds (places), podcasts and smart home are shared by the household; the Cue list, downloads and Tide belong to the signed-in person, so where a tool description says Nate it means whoever is signed in. ` + "Act on plain requests like \"add bacon to Stock\" or \"add the new Jason Bateman movie to Cue\" without asking to confirm, then report the one-line result. \"Download <movie, show or book>\" means cue_push. For smart home requests call home_state first to get the entity_id, then home_set.",
+      instructions: `Signed in as ${ctx.owner ? 'Nate' : ctx.email + ', a member of Nate\'s household'}. Tools for the household's apps: Stock (groceries, pantry, recipes), Rounds (places), podcasts and smart home are shared by the household; the Cue list, downloads and Tide belong to the signed-in person, so where a tool description says Nate it means whoever is signed in. ` + "Act on plain requests like \"add bacon to Stock\" or \"add the new Jason Bateman movie to Cue\" without asking to confirm, then report the one-line result. \"Download <movie, show or book>\" means cue_push. For smart home requests call home_state first to get the entity_id, then home_set." + (ctx.owner ? " Nate's own context lives behind memory_search (decisions, project state, plans from his Claude Code sessions) and note_search (his Apple Notes): check them before saying you don't know something about his life or projects, and use note_save when he asks to save or note something." : ""),
     })
   }
   if (method === 'ping') return reply({})

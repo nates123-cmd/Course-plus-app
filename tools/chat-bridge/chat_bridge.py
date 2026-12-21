@@ -349,7 +349,151 @@ def media_cancel(args, user):
                        f"Cue shows it as Stopped within about 10 minutes."}
 
 
+# --------------------------------------------------------------------------- #
+# Notes + memory (Nate only)
+# --------------------------------------------------------------------------- #
+# Two plain-markdown folders on this box, both read-only from here:
+#   memory  ~/.claude/projects/-home-nate/memory  Claude Code memory (Syncthing <-> Mac)
+#   apple   ~/notes-mirror                        Apple Notes, read-only nightly export from the Mac
+# Reads never leave these roots (realpath check). Saving a note does not come
+# through here: suite-mcp queues it for the iPhone (functions/phone-notes).
+NATE = os.environ.get("CHAT_BRIDGE_NATE") or (OWNERS[0] if OWNERS else "")
+ROOTS = {
+    "memory": os.path.expanduser(os.environ.get("MEMORY_DIR", "~/.claude/projects/-home-nate/memory")),
+    "apple": os.path.expanduser(os.environ.get("APPLE_NOTES_DIR", "~/notes-mirror")),
+}
+PRIVATE = {"memory_search", "memory_read", "note_search", "note_read"}
+_SKIP_DIRS = {".stversions", ".stfolder", ".git"}
+
+
+def _md_files(root):
+    if not os.path.isdir(root):
+        return
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
+        for fn in filenames:
+            if fn == "INDEX.md" and dirpath == root:
+                continue  # the Apple Notes mirror's table of contents matches everything
+            if fn.endswith(".md") and ".sync-conflict-" not in fn and not fn.startswith("."):
+                yield os.path.join(dirpath, fn)
+
+
+def _read_text(path, cap=400_000):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read(cap)
+
+
+def _front(text):
+    """name/description from a memory file's frontmatter, if it has one."""
+    out = {}
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        for line in text[3:end if end > 0 else 0].splitlines():
+            if ":" in line and not line.startswith(" "):
+                k, v = line.split(":", 1)
+                out[k.strip()] = v.strip().strip("\"'")
+    return out
+
+
+def _words(q):
+    w = [x for x in re.findall(r"[\w'’-]+", str(q or "").lower()) if len(x) > 1]
+    if not w:
+        raise Refused("q needs at least one word to search for")
+    return w[:12]
+
+
+def _search(sources, q, limit):
+    words = _words(q)
+    limit = max(1, min(int(limit or 8), 25))
+    hits = []
+    for src in sources:
+        root = ROOTS[src]
+        for path in _md_files(root):
+            try:
+                text = _read_text(path)
+            except OSError:
+                continue
+            rel = os.path.relpath(path, root)
+            low, name = text.lower(), rel.lower()
+            present = [w for w in words if w in low or w in name]
+            if not present:
+                continue
+            score = sum(low.count(w) + 8 * name.count(w) for w in present) + 25 * len(present)
+            fm = _front(text) if src == "memory" else {}
+            body = text
+            if text.startswith("---"):
+                end = text.find("\n---", 3)
+                body = text[end + 4:] if end > 0 else text
+            snippets = []
+            for line in body.splitlines():
+                ll = line.lower()
+                if any(w in ll for w in words) and line.strip() and not line.startswith("---"):
+                    snippets.append(line.strip()[:220])
+                    if len(snippets) == 3:
+                        break
+            hits.append({
+                "all_words": len(present) == len(words), "score": score,
+                "path": f"{src}/{rel}", "title": fm.get("name") or os.path.splitext(os.path.basename(rel))[0],
+                **({"description": fm["description"][:300]} if fm.get("description") else {}),
+                "modified": datetime.fromtimestamp(os.path.getmtime(path), timezone.utc).date().isoformat(),
+                "snippets": snippets,
+            })
+    # Notes that contain every word first, then by score.
+    hits.sort(key=lambda h: (not h["all_words"], -h["score"]))
+    for h in hits:
+        h.pop("score")
+    return {"results": hits[:limit], "total_matches": len(hits)}
+
+
+def _resolve(path, allowed):
+    """'apple/iCloud/Notes/x.md' -> absolute path, refusing anything outside its root."""
+    src, _, rel = str(path or "").strip().lstrip("/").partition("/")
+    if src not in allowed or not rel:
+        raise Refused(f"path must start with one of: {', '.join(s + '/' for s in allowed)}")
+    if not rel.endswith(".md"):
+        rel += ".md"
+    root = os.path.realpath(ROOTS[src])
+    full = os.path.realpath(os.path.join(root, rel))
+    if not full.startswith(root + os.sep):
+        raise Refused("path is outside the notes folders")
+    return src, full
+
+
+def _read(src, full, cap=30_000):
+    if not os.path.isfile(full):
+        raise Refused("no such note. Search first and pass the path exactly as returned")
+    text = _read_text(full, cap + 1)
+    return {"path": f"{src}/{os.path.relpath(full, os.path.realpath(ROOTS[src]))}",
+            "modified": datetime.fromtimestamp(os.path.getmtime(full), timezone.utc).isoformat(timespec="minutes"),
+            "truncated": len(text) > cap, "content": text[:cap]}
+
+
+def memory_search(args):
+    return _search(["memory"], args.get("q"), args.get("limit"))
+
+
+def memory_read(args):
+    name = str(args.get("name") or "").strip()
+    if name.startswith("memory/"):
+        name = name[len("memory/"):]
+    if not name or "/" in name:
+        raise Refused("name is a memory file name from memory_search, e.g. project_stoop_light.md")
+    return _read(*_resolve("memory/" + name, ("memory",)))
+
+
+def note_search(args):
+    return _search(["apple"], args.get("q"), args.get("limit"))
+
+
+def note_read(args):
+    return _read(*_resolve(args.get("path"), ("apple",)))
+
+
 HANDLERS = {
+    "memory_search": memory_search,
+    "memory_read": memory_read,
+    "note_search": note_search,
+    "note_read": note_read,
     "podcast_add": podcast_add,
     "podcast_status": podcast_status,
     "podcast_shows": podcast_shows,
@@ -377,6 +521,9 @@ def run(row):
             raise Refused(f"unknown command {kind!r}")
         if not isinstance(args, dict):
             raise Refused("args must be an object")
+        # Memory and notes are Nate's alone, whoever else the household lets in.
+        if kind in PRIVATE and (not NATE or row["user_id"] != NATE):
+            raise Refused("notes and memory are only available to Nate")
         # media_cancel acts on the caller's own request, so it needs to know who asked.
         result = fn(args, row["user_id"]) if kind == "media_cancel" else fn(args)
         _finish(row["id"], "done", result)
