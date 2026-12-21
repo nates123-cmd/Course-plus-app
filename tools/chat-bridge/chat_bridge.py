@@ -352,22 +352,18 @@ def media_cancel(args, user):
 # --------------------------------------------------------------------------- #
 # Notes + memory (Nate only)
 # --------------------------------------------------------------------------- #
-# Three plain-markdown folders on this box:
+# Two plain-markdown folders on this box, both read-only from here:
 #   memory  ~/.claude/projects/-home-nate/memory  Claude Code memory (Syncthing <-> Mac)
-#   vault   ~/vault                               Obsidian vault (Syncthing <-> Mac <-> iCloud <-> phone)
 #   apple   ~/notes-mirror                        Apple Notes, read-only nightly export from the Mac
-# Reads never leave these roots (realpath check). The only write is note_save,
-# into the vault, and it never overwrites: create refuses an existing file,
-# append adds a dated section to the end.
+# Reads never leave these roots (realpath check). Saving a note does not come
+# through here: suite-mcp queues it for the iPhone (functions/phone-notes).
 NATE = os.environ.get("CHAT_BRIDGE_NATE") or (OWNERS[0] if OWNERS else "")
 ROOTS = {
     "memory": os.path.expanduser(os.environ.get("MEMORY_DIR", "~/.claude/projects/-home-nate/memory")),
-    "vault": os.path.expanduser(os.environ.get("VAULT_DIR", "~/vault")),
     "apple": os.path.expanduser(os.environ.get("APPLE_NOTES_DIR", "~/notes-mirror")),
 }
-PRIVATE = {"memory_search", "memory_read", "note_search", "note_read", "note_save"}
-_SKIP_DIRS = {".obsidian", ".stversions", ".stfolder", ".trash", ".git"}
-_BAD_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+PRIVATE = {"memory_search", "memory_read", "note_search", "note_read"}
+_SKIP_DIRS = {".stversions", ".stfolder", ".git"}
 
 
 def _md_files(root):
@@ -450,7 +446,7 @@ def _search(sources, q, limit):
 
 
 def _resolve(path, allowed):
-    """'vault/Claude/x.md' -> absolute path, refusing anything outside its root."""
+    """'apple/iCloud/Notes/x.md' -> absolute path, refusing anything outside its root."""
     src, _, rel = str(path or "").strip().lstrip("/").partition("/")
     if src not in allowed or not rel:
         raise Refused(f"path must start with one of: {', '.join(s + '/' for s in allowed)}")
@@ -486,62 +482,11 @@ def memory_read(args):
 
 
 def note_search(args):
-    src = str(args.get("source") or "all").lower()
-    sources = {"all": ["vault", "apple"], "obsidian": ["vault"], "vault": ["vault"], "apple": ["apple"]}.get(src)
-    if not sources:
-        raise Refused("source must be all, obsidian or apple")
-    return _search(sources, args.get("q"), args.get("limit"))
+    return _search(["apple"], args.get("q"), args.get("limit"))
 
 
 def note_read(args):
-    return _read(*_resolve(args.get("path"), ("vault", "apple")))
-
-
-def _clean_segment(s, max_len):
-    s = _BAD_NAME.sub("-", str(s or "")).strip().strip(".").strip()
-    return re.sub(r"\s+", " ", s)[:max_len].strip()
-
-
-def note_save(args):
-    title = _clean_segment(args.get("title"), 100)
-    body = str(args.get("body") or "").strip()
-    mode = str(args.get("mode") or "create").lower()
-    if not title:
-        raise Refused("title is required")
-    if not body:
-        raise Refused("body is required")
-    if len(body) > 60_000:
-        raise Refused("body is too long for one note (60k characters max)")
-    if mode not in ("create", "append"):
-        raise Refused("mode must be create or append")
-    folder = "/".join(p for p in (_clean_segment(x, 60) for x in str(args.get("folder") or "Claude").split("/")) if p) or "Claude"
-    vault = os.path.realpath(ROOTS["vault"])
-    if not os.path.isdir(vault):
-        raise RuntimeError("the Obsidian vault is not on the home server yet")
-    d = os.path.realpath(os.path.join(vault, folder))
-    if not (d == vault or d.startswith(vault + os.sep)):
-        raise Refused("folder is outside the vault")
-    full = os.path.join(d, title + ".md")
-    rel = os.path.relpath(full, vault)
-    now = datetime.now(timezone.utc).astimezone()
-    try:
-        from zoneinfo import ZoneInfo
-        now = datetime.now(ZoneInfo("America/New_York"))
-    except Exception:
-        pass
-    stamp = now.strftime("%Y-%m-%d %-I:%M %p")
-    if os.path.exists(full):
-        if mode != "append":
-            raise Refused(f"a note named {rel!r} already exists. Use mode append to add to it, or another title")
-        with open(full, "a", encoding="utf-8") as f:
-            f.write(f"\n\n## {stamp}\n\n{body}\n")
-        return {"message": f"Appended to Obsidian note {rel}", "path": f"vault/{rel}"}
-    os.makedirs(d, exist_ok=True)
-    tmp = full + ".tmp-chat-bridge"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(f"---\ncreated: {now.strftime('%Y-%m-%d %H:%M')}\nsource: claude\n---\n\n{body}\n")
-    os.replace(tmp, full)
-    return {"message": f"Saved Obsidian note {rel}", "path": f"vault/{rel}"}
+    return _read(*_resolve(args.get("path"), ("apple",)))
 
 
 HANDLERS = {
@@ -549,7 +494,6 @@ HANDLERS = {
     "memory_read": memory_read,
     "note_search": note_search,
     "note_read": note_read,
-    "note_save": note_save,
     "podcast_add": podcast_add,
     "podcast_status": podcast_status,
     "podcast_shows": podcast_shows,

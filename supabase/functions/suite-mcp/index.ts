@@ -428,14 +428,29 @@ const ops: Record<string, (a: any, ctx: Ctx) => Promise<any>> = {
 
   // ---------- Smart home (Home Assistant on the home server) ----------
   home_state: ({ q, kind }, ctx) => box(ctx, 'home_state', { q, kind }),
-  // Notes + memory live as markdown on the home server (Claude Code memory,
-  // the Obsidian vault, the nightly Apple Notes export); chat-bridge searches,
-  // reads and writes them there. Nate only, enforced here and on the box.
+  // Memory and the nightly Apple Notes export live as markdown on the home
+  // server, where chat-bridge searches and reads them. Nate only, enforced here
+  // and on the box. note_save does not touch the box: it queues a row that an
+  // iPhone Shortcut turns into a real Apple Note (see functions/phone-notes).
   memory_search: ({ q, limit }, ctx) => box(ctx, 'memory_search', { q, limit }),
   memory_read: ({ name }, ctx) => box(ctx, 'memory_read', { name }),
-  note_search: ({ q, source, limit }, ctx) => box(ctx, 'note_search', { q, source, limit }),
+  note_search: ({ q, limit }, ctx) => box(ctx, 'note_search', { q, limit }),
   note_read: ({ path }, ctx) => box(ctx, 'note_read', { path }),
-  note_save: ({ title, body, folder, mode }, ctx) => box(ctx, 'note_save', { title, body, folder, mode }),
+  async note_save(a, ctx) {
+    const title = String(a.title || '').replace(/\s+/g, ' ').trim().slice(0, 150)
+    let body = String(a.body || '').trim()
+    // The title becomes the note's first line; drop a repeat of it in the body.
+    const first = body.split('\n', 1)[0]
+    if (/^#\s/.test(first) && first.replace(/^#\s+/, '').trim().toLowerCase() === title.toLowerCase()) {
+      body = body.slice(first.length).trim()
+    }
+    if (!title || !body) throw new Error('title and body are both required')
+    if (body.length > 60_000) throw new Error('That is too long for one note (60,000 characters max).')
+    const { data, error } = await admin.from('phone_notes')
+      .insert({ user_id: ctx.uid, title, body }).select('id').single()
+    must(error)
+    return { ok: true, id: data!.id, status: 'queued', result: `"${title}" is queued for Apple Notes. It is created when the iPhone Shortcut next runs (on closing the Claude app).` }
+  },
   home_set: ({ entity_id, action, brightness_pct, temperature, mode, position }, ctx) =>
     box(ctx, 'home_set', { entity_id, action, brightness_pct, temperature, mode, position }),
 
@@ -633,9 +648,9 @@ const TOOLS = [
   { name: 'tide_today', description: "Today's Tide totals: water, caffeine, calories and macros, meals, and drinks. Tide's day runs 5am to 5am New York time.", inputSchema: S({}) },
   { name: 'memory_search', description: "Search Nate's Claude Code memory: the facts, decisions, project state and landmines his Claude Code sessions have saved (home server, apps, trips, purchases, people, health plans, past debates). Use whenever Nate says \"pull up the memory of X\", \"what did we decide about X\", \"where did we get to on X\", or asks about one of his own projects, purchases or plans you don't already know. Plain words, not a sentence (\"junk lot\", \"bonsai\", \"AC covers\"). Returns file names with a one-line description and matching lines; open the best one with memory_read before answering.", inputSchema: S({ q: str, limit: num }, ['q']) },
   { name: 'memory_read', description: 'Read one Claude Code memory file in full by its name from memory_search (e.g. project_stoop_light.md). Memories can be out of date: say when one looks stale.', inputSchema: S({ name: str }, ['name']) },
-  { name: 'note_search', description: "Search Nate's notes: his Obsidian vault and his Apple Notes (a read-only copy refreshed nightly from his Mac). source: all (default), obsidian or apple. Plain words. Returns paths, titles and matching lines; open one with note_read.", inputSchema: S({ q: str, source: { type: 'string', enum: ['all', 'obsidian', 'apple'] }, limit: num }, ['q']) },
-  { name: 'note_read', description: 'Read one note in full by the path note_search returned (starts with vault/ or apple/).', inputSchema: S({ path: str }, ['path']) },
-  { name: 'note_save', description: "Save a note to Nate's Obsidian vault (\"save this to a note\", \"note this\", \"put that in my notes\"). It syncs to Obsidian on his phone and Mac. Write it ready to read later: a clear title, markdown body with the real content (amounts, links, search terms, steps), not a summary of the chat. Recipe and drink amounts in grams with volume in parentheses. folder defaults to Claude; use a subfolder like Cooking, Travel or Home when it fits. mode create (default) refuses an existing title; to add to a note Nate already has, note_search first, then mode append with that exact title and folder. Apple Notes cannot be written from here; new notes go to Obsidian.", inputSchema: S({ title: str, body: str, folder: str, mode: { type: 'string', enum: ['create', 'append'] } }, ['title', 'body']) },
+  { name: 'note_search', description: "Search Nate's Apple Notes (a read-only copy refreshed nightly from his Mac, so notes from today may be missing). Plain words. Returns paths, titles and matching lines; open one with note_read.", inputSchema: S({ q: str, limit: num }, ['q']) },
+  { name: 'note_read', description: 'Read one Apple Note in full by the path note_search returned (starts with apple/).', inputSchema: S({ path: str }, ['path']) },
+  { name: 'note_save', description: "Save a new note to Apple Notes on Nate's iPhone (\"save this to a note\", \"note this\", \"put that in my notes\"), often to read offline on a plane. Write it to stand alone with no internet and no chat: a clear title, then a markdown body with the full content (amounts, steps, addresses, facts), not a summary and not just links. Do not repeat the title in the body. Recipe and drink amounts in grams with volume in parentheses. The note is queued, then his iPhone creates it when he closes the Claude app while online; say it is queued, not that it is already in Notes. Always makes a new note; it cannot edit or add to an existing one.", inputSchema: S({ title: str, body: str }, ['title', 'body']) },
 ]
 
 // ── auth helpers ──
@@ -657,7 +672,7 @@ async function handleRpc(msg: any, ctx: Ctx) {
       protocolVersion: params?.protocolVersion || '2025-06-18',
       capabilities: { tools: {} },
       serverInfo: { name: 'suite', version: '0.1.0' },
-      instructions: `Signed in as ${ctx.owner ? 'Nate' : ctx.email + ', a member of Nate\'s household'}. Tools for the household's apps: Stock (groceries, pantry, recipes), Rounds (places), podcasts and smart home are shared by the household; the Cue list, downloads and Tide belong to the signed-in person, so where a tool description says Nate it means whoever is signed in. ` + "Act on plain requests like \"add bacon to Stock\" or \"add the new Jason Bateman movie to Cue\" without asking to confirm, then report the one-line result. \"Download <movie, show or book>\" means cue_push. For smart home requests call home_state first to get the entity_id, then home_set." + (ctx.owner ? " Nate's own context lives behind memory_search (decisions, project state, plans from his Claude Code sessions) and note_search (Obsidian + Apple Notes): check them before saying you don't know something about his life or projects, and use note_save when he asks to save or note something." : ""),
+      instructions: `Signed in as ${ctx.owner ? 'Nate' : ctx.email + ', a member of Nate\'s household'}. Tools for the household's apps: Stock (groceries, pantry, recipes), Rounds (places), podcasts and smart home are shared by the household; the Cue list, downloads and Tide belong to the signed-in person, so where a tool description says Nate it means whoever is signed in. ` + "Act on plain requests like \"add bacon to Stock\" or \"add the new Jason Bateman movie to Cue\" without asking to confirm, then report the one-line result. \"Download <movie, show or book>\" means cue_push. For smart home requests call home_state first to get the entity_id, then home_set." + (ctx.owner ? " Nate's own context lives behind memory_search (decisions, project state, plans from his Claude Code sessions) and note_search (his Apple Notes): check them before saying you don't know something about his life or projects, and use note_save when he asks to save or note something." : ""),
     })
   }
   if (method === 'ping') return reply({})
