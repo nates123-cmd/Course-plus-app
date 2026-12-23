@@ -82,8 +82,29 @@ function textToBlocks(text: string) {
   }
   fp(); fu(); fo(); return blocks
 }
+// Port of src/lib/blocks.js blocksToText. Rich bodies (pasted tables, headings)
+// are stored as one { md } block and legacy tables as { table: rows }; without
+// both branches those notes read back over MCP as an empty body.
+const tableCell = (v: any) => String(v ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>').trim()
+function tableToMd(rows: any[][] = []) {
+  if (!rows || !rows.length) return ''
+  const width = rows.reduce((n, r) => Math.max(n, (r || []).length), 0)
+  if (!width) return ''
+  const line = (r: any[]) => '| ' + Array.from({ length: width }, (_, i) => tableCell((r || [])[i])).join(' | ') + ' |'
+  const [head, ...body] = rows
+  return [line(head), '| ' + Array(width).fill('---').join(' | ') + ' |', ...body.map(line)].join('\n')
+}
 function blocksToText(blocks: any[] = []) {
-  return (blocks || []).map((b) => b.p || (b.ul ? b.ul.map((i: string) => '- ' + i).join('\n') : (b.ol ? b.ol.map((i: string, n: number) => `${n + 1}. ${i}`).join('\n') : (b.links ? b.links.map((l: string) => `[[${l}]]`).join(' ') : '')))).filter(Boolean).join('\n\n')
+  return (blocks || []).map((b) => {
+    if (!b) return ''
+    if (b.md != null) return String(b.md)
+    if (b.p) return b.p
+    if (b.ul) return b.ul.map((i: string) => '- ' + i).join('\n')
+    if (b.ol) return b.ol.map((i: string, n: number) => `${n + 1}. ${i}`).join('\n')
+    if (b.table) return tableToMd(b.table)
+    if (b.links) return b.links.map((l: string) => `[[${l}]]`).join(' ')
+    return ''
+  }).filter(Boolean).join('\n\n')
 }
 const ymdNum = (d: any) => (d && d.y != null ? d.y * 10000 + (d.m + 1) * 100 + d.d : 0)
 const mapTask = (r: any) => ({ id: r.id, project: r.project_id, label: r.label, done: !!r.done, next: !!r.next, waiting: r.waiting || null, due: ymdStr(r.due_date) || r.due || null, workType: r.work_type || null, meeting: r.meeting_id || null, priority: r.priority ?? null, status: r.task_status || null, notes: r.notes || null, sort: r.sort ?? 0, repeats: recurrenceLabel(r.recurrence), recurrence: r.recurrence || null })

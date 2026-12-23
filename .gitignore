@@ -20,3 +20,4 @@ mcp/.session.json
 # Tauri desktop build artifacts
 src-tauri/target/
 src-tauri/gen/
+__pycache__/

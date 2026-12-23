@@ -227,7 +227,7 @@ async function writeStockStatus(
       amount: null,
       addedAt: new Date().toISOString(),
       originId: 'manual', // see landmine above — must stay 'manual'
-      originLabel: src === 'reminders' ? 'from Reminders' : src === 'suite' ? 'from Suite' : 'added by voice',
+      originLabel: src === 'reminders' ? 'from Reminders' : src === 'suite' ? 'from Suite' : src === 'claude' ? 'from Claude' : 'added by voice',
     },
   })
   if (error) throw new Error(`extras: ${error.message}`)

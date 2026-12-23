@@ -15,7 +15,7 @@ import { transcribeInBrowser, transcribeInBrowserDetailed, browserWhisperSupport
 import { labelChunks, enrollVoiceprint, hasVoiceprint, clearVoiceprint, diarizeSupported } from './lib/diarize'
 import { synthesizeMeeting } from './lib/ai'
 import { claudeCost } from './lib/claude'
-import { createNote, updateNote, deleteNote } from './lib/db'
+import { createNote, updateNote, deleteNote, savedTranscriptLength } from './lib/db'
 import { markdownToBlocks, blocksToText } from './lib/blocks'
 import { seriesForTitle, buildSeriesAgenda, normalizeTitle } from './lib/seriesAgenda'
 import { findMeetingNote, labelFromIso, todayIso, dateLabel } from './lib/meetingKey'
@@ -71,7 +71,7 @@ export function RecorderProvider({ go, children }) {
   const [agenda, setAgenda] = useState('')     // pre-meeting prep notes
   const [notes, setNotes] = useState('')       // live notes (highest-signal)
   const [source, setSource] = useState('paste') // transcript source: 'paste' | 'record'
-  const [detail, setDetail] = useState('low') // synthesis depth: low | medium | high (Brief is the default)
+  const [detail, setDetail] = useState('medium') // synthesis depth: low | medium | high (Medium is the default; Brief gave 3 bullets for a 2h meeting)
   // quick: one-tap record mode — hides all pre-fields, auto-synthesizes on stop
   // (detail='medium') and auto-fills title + a suggested project from the content.
   const [quick, setQuick] = useState(false)
@@ -273,6 +273,22 @@ export function RecorderProvider({ go, children }) {
   const skipNextRef = useRef(false)   // next change is a load, not an edit
   const frozenRef = useRef(false)     // finalize in progress — autosave stands down
   const saveNowRef = useRef(null)
+  // Audio hold: the recording's chunks stay in IndexedDB after transcription
+  // and are deleted only once the server is read back holding the transcript.
+  // Until then a reload shows the "Interrupted recording found" card, and a
+  // new recording refuses to start (start() would wipe the chunks).
+  const audioPendingRef = useRef(false)
+  const confirmAudioSaved = async (id, written) => {
+    if (!audioPendingRef.current || !id) return
+    const want = String(written || '').trim().length
+    if (!want) return
+    try {
+      if (await savedTranscriptLength(id) >= want) {
+        audioPendingRef.current = false
+        await clearRecovered()
+      }
+    } catch { /* keep the audio; the next save retries */ }
+  }
   const saveNow = async () => {
     const id = draftIdRef.current
     if (!id || frozenRef.current) return
@@ -286,6 +302,7 @@ export function RecorderProvider({ go, children }) {
       if (wasNew) await createNote({ ...fields, id })
       else await updateNote(id, fields)
       upsertNoteLocal({ ...fields, id, updatedAt: new Date().toISOString() })
+      await confirmAudioSaved(id, fields.transcript)
       // The composer may have switched meetings while this write was in the
       // air (open() flushes the old one first). Only the binding this write
       // belongs to gets marked saved — never the new one.
@@ -339,6 +356,7 @@ export function RecorderProvider({ go, children }) {
     } catch (e) { frozenRef.current = false; throw e }
     draftIdRef.current = id; draftSavedRef.current = true; setNoteIncomplete(false)
     upsertNoteLocal({ ...full, id, updatedAt: new Date().toISOString() })
+    await confirmAudioSaved(id, full.transcript)
     return id
   }
 
@@ -347,6 +365,8 @@ export function RecorderProvider({ go, children }) {
     const id = draftIdRef.current
     frozenRef.current = true; clearTimers()
     try { if (draftSavedRef.current && id) { await deleteNote(id); removeNoteLocal(id) } } catch {}
+    audioPendingRef.current = false
+    clearRecovered().catch(() => {}) // explicit discard: the audio goes too
     clear()
   }
 
@@ -371,7 +391,7 @@ export function RecorderProvider({ go, children }) {
       setLines(dl || linesFor(text))
       setProc('ready')
       setRecoveredBlob(null); setRecoveredReason(null)
-      clearRecovered().catch(() => {})
+      audioPendingRef.current = true // cleared by confirmAudioSaved once the server holds it
     } catch (e) { setError(humanize(e)); setProc('ready') }
   }
   // Save the orphaned audio to disk — the escape hatch when neither engine can
@@ -385,7 +405,7 @@ export function RecorderProvider({ go, children }) {
     document.body.appendChild(a); a.click(); a.remove()
     setTimeout(() => URL.revokeObjectURL(url), 60000)
   }
-  const dismissRecovered = () => { setRecoveredBlob(null); setRecoveredReason(null); clearRecovered().catch(() => {}) }
+  const dismissRecovered = () => { audioPendingRef.current = false; setRecoveredBlob(null); setRecoveredReason(null); clearRecovered().catch(() => {}) }
 
   // Rename a diarized speaker (e.g. "Speaker A" → "Nate") everywhere: the line
   // labels AND the raw transcript, so synthesis + the saved note use real names.
@@ -424,6 +444,32 @@ export function RecorderProvider({ go, children }) {
     setProc(synthesized ? 'done' : (n.transcript ? 'ready' : PROC_IDLE))
   }
 
+  // The bound note was just edited outside the composer (Note edit view): take
+  // the saved version, or the composer's older copy would autosave over it.
+  // One thing outranks the saved note: a transcript whose audio is still held,
+  // because the server hasn't confirmed it. Dropping that text here would let a
+  // later, shorter save pass confirmAudioSaved and delete the only audio.
+  const rebindFresh = (fresh) => {
+    staleRef.current = null
+    clearTimers()
+    const held = audioPendingRef.current ? (transcriptText || '').trim() : ''
+    const heldLines = lines
+    loadDraftFromNote(fresh)
+    if (held && held !== (fresh.transcript || '').trim()) {
+      setTranscriptText(held); setLines(heldLines); setSource('record'); setProc('ready')
+      skipNextRef.current = false // not on the server yet: autosave it
+    }
+  }
+  const staleRef = useRef(null) // id of a note edited elsewhere, until re-read
+  const noteEdited = (id) => { staleRef.current = id }
+  useEffect(() => {
+    if (!staleRef.current || staleRef.current !== noteId) return
+    if (status === 'recording' || status === 'paused' || proc === 'transcribing' || proc === 'synth') return
+    const fresh = noteById(noteId)
+    if (fresh) rebindFresh(fresh)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allNotes])
+
   // A crash copy newer than the DB row wins (the tab died before autosave ran).
   const applyLocalCopy = (id, updatedAt) => {
     try {
@@ -459,7 +505,7 @@ export function RecorderProvider({ go, children }) {
     // stale copy first or it would overwrite the edits that were just saved.
     if (target.noteId && target.reload && target.noteId === noteId) {
       const fresh = noteById(target.noteId)
-      if (fresh) { clearTimers(); loadDraftFromNote(fresh); return true }
+      if (fresh) { rebindFresh(fresh); return true }
     }
     if (target.noteId) { if (target.noteId === noteId) return true }
     else if (target.title != null && noteId && normalizeTitle(target.title) === normalizeTitle(title) && (!dateIso || dateIso === tIso)) return true
@@ -506,6 +552,14 @@ export function RecorderProvider({ go, children }) {
   // a meeting with a transcript APPENDS to it (see stopAndTranscribe). "Start
   // over" is reset(), an explicit button.
   const start = async () => {
+    // recorder.start() wipes the stored chunks. Never let it eat audio whose
+    // transcript hasn't been confirmed on the server: surface it instead.
+    const held = await getRecovered()
+    if (held && held.size) {
+      if (!recoveredBlob) { setRecoveredBlob(held); setRecoveredReason(null) } // keep a 'silent' hold's card as is
+      setError('The last recording hasn\u2019t been confirmed saved yet. Save this meeting, or Download / Recover / Discard the held audio at the top, before recording again.')
+      return
+    }
     setError(null); setWarn(null); setCost(null)
     setTStatus(''); setModelPct(0)
     setProc(PROC_IDLE)
@@ -642,7 +696,7 @@ export function RecorderProvider({ go, children }) {
       } else setWarn(null)
       setSource('record')
       setProc('ready')
-      clearRecovered().catch(() => {}) // audio captured into the transcript; no longer "interrupted"
+      audioPendingRef.current = true // keep the audio until the server is read back holding this transcript
       // Quick mode: go straight to synthesis (medium) — no manual Synthesize tap.
       // Pass the local txt/withAt since setState hasn't flushed yet this tick.
       if (quick) await doSynth({ text: txt, lineList: withAt, detailLevel: 'medium', quick: true })
@@ -730,7 +784,9 @@ export function RecorderProvider({ go, children }) {
     draftIdRef.current = null; draftSavedRef.current = false; lastSavedRef.current = null; frozenRef.current = false
     setRecoveredBlob(null); setRecoveredReason(null)
     try { if (id) localStorage.removeItem(DRAFT_PREFIX + id) } catch {}
-    clearRecovered().catch(() => {})
+    // Audio is NOT cleared here: confirmAudioSaved already did it if the save
+    // landed with the transcript; otherwise it stays for the recovery card.
+    audioPendingRef.current = false
   }
 
   const value = useMemo(() => ({
@@ -738,7 +794,7 @@ export function RecorderProvider({ go, children }) {
     title, home, pillar, projects, seriesId, people, agenda, notes, source, detail, quick, lines, transcriptText, synth, cost,
     speakers, diarize, recoveredBlob, recoveredReason,
     micId, inputLabel: recorder.inputLabel, silentFor: recorder.silentFor,
-    noteId, noteIncomplete, meetingDate, saveState, open, flushSave,
+    noteId, noteIncomplete, meetingDate, saveState, open, noteEdited, flushSave,
     engine, browserWhisperSupported, tStatus, modelPct,
     diarizeSupported, hasVoice, labelSpeakers, setLabelSpeakers, enrollVoice, clearVoice, enrollStatus, labelPct,
     tabAudio, tabAudioSupported, tabMixed, storageWarn, getAnalyser,

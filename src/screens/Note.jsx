@@ -329,7 +329,9 @@ export function NoteScreen() {
     patch.project = eProject || null
     patch.projects = linked
     patch.area = eProject ? (areaOfProject(eProject)?.id || null) : n.area
-    await updateNote(n.id, patch); await reload()
+    await updateNote(n.id, patch)
+    if (isMeeting) rec.noteEdited(n.id) // the composer may hold an older copy of this note
+    await reload()
   }
   const saveEdit = async () => {
     setSaving(true); setErr(null)
@@ -521,7 +523,7 @@ export function NoteScreen() {
             title={recBusy ? 'Another recording is in progress - finish it first' : 'Save these edits, then record. New audio is added to the end of the transcript.'}>
             {n.transcript || eTranscript.trim() ? 'Record more' : 'Record'}</Btn>
         </div>
-        <textarea value={eTranscript} onChange={(e) => setETranscript(e.target.value)} spellCheck={false}
+        <textarea value={eTranscript} onChange={(e) => setETranscript(e.target.value)} spellCheck={false} readOnly={recBusy && rec.noteId === n.id}
           placeholder={'Paste a transcript (Teams / Copilot), or tap Record.\nOne turn per line works best:  Name: what they said'}
           style={{ width: '100%', boxSizing: 'border-box', minHeight: 180, padding: '11px 13px', borderRadius: 8, resize: 'vertical',
             border: '1px solid ' + t.line, background: 'transparent', color: t.t1, fontFamily: f.body, fontSize: 13.5, lineHeight: 1.55 }} />

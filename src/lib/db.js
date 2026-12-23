@@ -249,11 +249,24 @@ const PATCH_COLS = {
   area: 'area', indexed: 'indexed', rawWords: 'raw_words', reference: 'reference',
   related: 'related', transcript: 'transcript', projects: 'projects', agenda: 'agenda', incomplete: 'incomplete', nextSteps: 'next_steps', seriesId: 'series_id',
 }
-export async function updateNote(id, patch) {
+// A saved transcript is the one thing that can't be rebuilt (the audio is gone
+// once it's transcribed), so a patch can never blank it: an empty/null
+// `transcript` is dropped from the write instead of overwriting what's stored.
+// Seen Dec 7 2026: a 2h meeting saved with transcript=null and was lost.
+// Pass { allowClearTranscript: true } for a deliberate clear.
+export async function updateNote(id, patch, { allowClearTranscript = false } = {}) {
   const row = { updated: patch.updated ?? 'now', updated_at: new Date().toISOString() }
   for (const k in patch) if (PATCH_COLS[k]) row[PATCH_COLS[k]] = patch[k]
+  if ('transcript' in row && !allowClearTranscript && !String(row.transcript ?? '').trim()) delete row.transcript
   const { error } = await supabase.from('cp_notes').update(row).eq('id', id)
   if (error) throw error
+}
+// Read back how much transcript the server actually holds for a note (0 if
+// none). Used to confirm a transcript landed before its audio is deleted.
+export async function savedTranscriptLength(id) {
+  const { data, error } = await supabase.from('cp_notes').select('transcript').eq('id', id).maybeSingle()
+  if (error) throw error
+  return String(data?.transcript ?? '').trim().length
 }
 export async function deleteNote(id) {
   const { error } = await supabase.from('cp_notes').delete().eq('id', id)
