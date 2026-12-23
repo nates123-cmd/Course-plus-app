@@ -444,6 +444,32 @@ export function RecorderProvider({ go, children }) {
     setProc(synthesized ? 'done' : (n.transcript ? 'ready' : PROC_IDLE))
   }
 
+  // The bound note was just edited outside the composer (Note edit view): take
+  // the saved version, or the composer's older copy would autosave over it.
+  // One thing outranks the saved note: a transcript whose audio is still held,
+  // because the server hasn't confirmed it. Dropping that text here would let a
+  // later, shorter save pass confirmAudioSaved and delete the only audio.
+  const rebindFresh = (fresh) => {
+    staleRef.current = null
+    clearTimers()
+    const held = audioPendingRef.current ? (transcriptText || '').trim() : ''
+    const heldLines = lines
+    loadDraftFromNote(fresh)
+    if (held && held !== (fresh.transcript || '').trim()) {
+      setTranscriptText(held); setLines(heldLines); setSource('record'); setProc('ready')
+      skipNextRef.current = false // not on the server yet: autosave it
+    }
+  }
+  const staleRef = useRef(null) // id of a note edited elsewhere, until re-read
+  const noteEdited = (id) => { staleRef.current = id }
+  useEffect(() => {
+    if (!staleRef.current || staleRef.current !== noteId) return
+    if (status === 'recording' || status === 'paused' || proc === 'transcribing' || proc === 'synth') return
+    const fresh = noteById(noteId)
+    if (fresh) rebindFresh(fresh)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allNotes])
+
   // A crash copy newer than the DB row wins (the tab died before autosave ran).
   const applyLocalCopy = (id, updatedAt) => {
     try {
@@ -474,6 +500,13 @@ export function RecorderProvider({ go, children }) {
     const tIso = target.date || todayIso()
     const bare = !target.noteId && target.title == null && !target.series && !target.quick && !target.project
     if (bare) return true
+    // reload: the caller just wrote this note (Note edit → Record), so re-read
+    // it from the DB instead of keeping the bound copy, and DON'T flush that
+    // stale copy first or it would overwrite the edits that were just saved.
+    if (target.noteId && target.reload && target.noteId === noteId) {
+      const fresh = noteById(target.noteId)
+      if (fresh) { rebindFresh(fresh); return true }
+    }
     if (target.noteId) { if (target.noteId === noteId) return true }
     else if (target.title != null && noteId && normalizeTitle(target.title) === normalizeTitle(title) && (!dateIso || dateIso === tIso)) return true
     else if (target.quick && noteId && quick) return true
@@ -761,7 +794,7 @@ export function RecorderProvider({ go, children }) {
     title, home, pillar, projects, seriesId, people, agenda, notes, source, detail, quick, lines, transcriptText, synth, cost,
     speakers, diarize, recoveredBlob, recoveredReason,
     micId, inputLabel: recorder.inputLabel, silentFor: recorder.silentFor,
-    noteId, noteIncomplete, meetingDate, saveState, open, flushSave,
+    noteId, noteIncomplete, meetingDate, saveState, open, noteEdited, flushSave,
     engine, browserWhisperSupported, tStatus, modelPct,
     diarizeSupported, hasVoice, labelSpeakers, setLabelSpeakers, enrollVoice, clearVoice, enrollStatus, labelPct,
     tabAudio, tabAudioSupported, tabMixed, storageWarn, getAnalyser,
